@@ -48,8 +48,8 @@ type Hub struct {
 	// UserID -> map of active client sessions
 	clients map[string]map[*Client]bool
 
-	// UserID -> active edge client
-	edgeClients map[string]*EdgeClient
+	// UserID -> HubID -> active edge client
+	edgeClients map[string]map[string]*EdgeClient
 
 	mu        sync.RWMutex
 	onMessage func(userID string, msg model.WSMessage)
@@ -65,7 +65,7 @@ func NewHub(
 ) *Hub {
 	return &Hub{
 		clients:     make(map[string]map[*Client]bool),
-		edgeClients: make(map[string]*EdgeClient),
+		edgeClients: make(map[string]map[string]*EdgeClient),
 		onMessage:   onMessage,
 		onEdgeMsg:   onEdgeMsg,
 		onEdgeDis:   onEdgeDis,
@@ -102,8 +102,8 @@ func (h *Hub) BroadcastToUser(userID string, msgType string, payload interface{}
 	h.mu.RUnlock()
 }
 
-// SendCommandToEdge forwards a command directly to the user's connected edge device CLI.
-func (h *Hub) SendCommandToEdge(userID string, msgType string, payload interface{}) error {
+// SendCommandToEdge forwards a command directly to a specific connected edge device, or broadcasts if hubID is empty/all.
+func (h *Hub) SendCommandToEdge(userID string, hubID string, msgType string, payload interface{}) error {
 	envelope := model.WSMessage{
 		Type:    msgType,
 		Payload: payload,
@@ -114,27 +114,75 @@ func (h *Hub) SendCommandToEdge(userID string, msgType string, payload interface
 	}
 
 	h.mu.RLock()
-	edge, ok := h.edgeClients[userID]
-	h.mu.RUnlock()
-
-	if !ok || edge == nil {
+	userEdges, ok := h.edgeClients[userID]
+	if !ok || len(userEdges) == 0 {
+		h.mu.RUnlock()
 		return ErrEdgeOffline
 	}
 
-	select {
-	case edge.send <- bytes:
-		return nil
-	case <-time.After(3 * time.Second):
-		return fmt.Errorf("timeout delivering action to edge device")
+	var targets []*EdgeClient
+	if hubID != "" && hubID != "all" {
+		if edge, exists := userEdges[hubID]; exists && edge != nil {
+			targets = append(targets, edge)
+		}
+	} else {
+		for _, edge := range userEdges {
+			targets = append(targets, edge)
+		}
 	}
+	h.mu.RUnlock()
+
+	if len(targets) == 0 {
+		return ErrEdgeOffline
+	}
+
+	var lastErr error
+	success := false
+	for _, edge := range targets {
+		select {
+		case edge.send <- bytes:
+			success = true
+		case <-time.After(3 * time.Second):
+			lastErr = fmt.Errorf("timeout delivering action to edge device %s", edge.hubID)
+		}
+	}
+	if success {
+		return nil
+	}
+	return lastErr
 }
 
-// IsEdgeOnline checks if a user's edge device is actively connected.
+// IsEdgeOnline checks if ANY edge device is actively connected for a user.
 func (h *Hub) IsEdgeOnline(userID string) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	_, ok := h.edgeClients[userID]
-	return ok
+	userEdges, ok := h.edgeClients[userID]
+	return ok && len(userEdges) > 0
+}
+
+// IsEdgeHubOnline checks if a specific edge hub is actively connected.
+func (h *Hub) IsEdgeHubOnline(userID, hubID string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	userEdges, ok := h.edgeClients[userID]
+	if !ok {
+		return false
+	}
+	edge, ok := userEdges[hubID]
+	return ok && edge != nil
+}
+
+// GetOnlineHubIDs returns all connected hub IDs for a user.
+func (h *Hub) GetOnlineHubIDs(userID string) []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var ids []string
+	if userEdges, ok := h.edgeClients[userID]; ok {
+		for id := range userEdges {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // HandleClientWebSocket upgrades browser or mobile app connections for an authenticated user.
@@ -177,7 +225,7 @@ func (h *Hub) HandleClientWebSocket(w http.ResponseWriter, r *http.Request, user
 }
 
 // HandleEdgeWebSocket establishes the authenticated reverse tunnel from the edge device CLI.
-func (h *Hub) HandleEdgeWebSocket(w http.ResponseWriter, r *http.Request, userID string, hubID string) {
+func (h *Hub) HandleEdgeWebSocket(w http.ResponseWriter, r *http.Request, userID string, hubID string, hubName string) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("[WebSocket] Edge upgrade error: %v", err)
@@ -193,19 +241,22 @@ func (h *Hub) HandleEdgeWebSocket(w http.ResponseWriter, r *http.Request, userID
 	}
 
 	h.mu.Lock()
-	// Replace previous edge connection if any
-	if prev, exists := h.edgeClients[userID]; exists && prev != nil {
+	if _, exists := h.edgeClients[userID]; !exists {
+		h.edgeClients[userID] = make(map[string]*EdgeClient)
+	}
+	if prev, exists := h.edgeClients[userID][hubID]; exists && prev != nil {
 		prev.conn.Close()
 	}
-	h.edgeClients[userID] = edge
+	h.edgeClients[userID][hubID] = edge
 	h.mu.Unlock()
 
-	log.Printf("[WebSocket] Edge Device CLI connected for user: %s (Hub: %s)", userID, hubID)
+	log.Printf("[WebSocket] Edge Device CLI connected for user: %s (Hub: %s, Name: %s)", userID, hubID, hubName)
 
-	// Notify user's clients that their edge hardware is now online
+	// Notify user's clients that this edge hardware is now online
 	h.BroadcastToUser(userID, "edge_status", map[string]interface{}{
 		"online": true,
 		"hub_id": hubID,
+		"name":   hubName,
 	})
 
 	go edge.writePump()
@@ -295,13 +346,18 @@ func (c *Client) writePump() {
 func (e *EdgeClient) readPump() {
 	defer func() {
 		e.hub.mu.Lock()
-		if curr, ok := e.hub.edgeClients[e.userID]; ok && curr == e {
-			delete(e.hub.edgeClients, e.userID)
+		if userEdges, ok := e.hub.edgeClients[e.userID]; ok {
+			if curr, exists := userEdges[e.hubID]; exists && curr == e {
+				delete(userEdges, e.hubID)
+			}
+			if len(userEdges) == 0 {
+				delete(e.hub.edgeClients, e.userID)
+			}
 		}
 		e.hub.mu.Unlock()
 		close(e.send)
 		e.conn.Close()
-		log.Printf("[WebSocket] Edge Device CLI disconnected for user: %s", e.userID)
+		log.Printf("[WebSocket] Edge Device CLI disconnected for user: %s (Hub: %s)", e.userID, e.hubID)
 
 		if e.hub.onEdgeDis != nil {
 			e.hub.onEdgeDis(e.userID, e.hubID)

@@ -13,11 +13,13 @@ Key Capabilities:
 """
 
 import base64
+from collections import deque
 from datetime import datetime, timezone
 import json
 import logging
 import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
@@ -38,7 +40,13 @@ logger = logging.getLogger("OmniHomeEdge.Camera")
 MODELS_DIR = Path(__file__).parent / "models"
 FACE_CASCADE_PATH = MODELS_DIR / "haarcascade_frontalface_default.xml"
 EYE_CASCADE_PATH = MODELS_DIR / "haarcascade_eye.xml"
-STORAGE_DIR = Path.home() / ".omnihome"
+def get_storage_dir() -> Path:
+    env_dir = os.environ.get("OMNIHOME_DIR")
+    if env_dir:
+        return Path(env_dir)
+    return Path.home() / ".omnihome"
+
+STORAGE_DIR = get_storage_dir()
 
 
 class EdgeCamera:
@@ -52,6 +60,8 @@ class EdgeCamera:
         face_detection: bool = True,
         cooldown_seconds: float = 5.0,
         hub_id: str = "pi-edge",
+        camera_id: str = "cam-front-door",
+        db: Optional[Any] = None,
     ):
         self.source = self._parse_source(source)
         self.width = width
@@ -59,6 +69,8 @@ class EdgeCamera:
         self.face_detection_enabled = face_detection
         self.cooldown_seconds = cooldown_seconds
         self.hub_id = hub_id
+        self.camera_id = camera_id
+        self.db = db
 
         self.cap = None
         self.is_synthetic = False
@@ -86,8 +98,134 @@ class EdgeCamera:
         self.is_trained: bool = False
         self.last_action_dispatch: Dict[str, float] = {}
 
+        # In-memory rolling pre-roll ring buffer (3-5s prior to event)
+        self.pre_roll_buffer = deque(maxlen=45)
+        self.active_event_frames: List[Any] = []
+        self.recording_active: bool = False
+        self.event_start_time: float = 0.0
+        self.last_human_seen_time: float = 0.0
+        self.current_event_reason: str = "human_detected"
+        self.current_event_subject: str = ""
+        self.grace_period_seconds: float = 5.0
+        self.max_clip_seconds: float = 60.0
+        self.edge_video_recording: bool = False
+        self.recording_clip_seconds: int = 8
+        self.server_vision_enabled: bool = True
+        self.last_human_detection_time: float = 0.0
+
         # Load any previously saved face profiles from disk
         self._load_cached_profiles()
+
+    def wipe_buffer(self):
+        """Immediately wipes all video frame buffers from memory (zero persistence)."""
+        self.pre_roll_buffer.clear()
+        self.active_event_frames.clear()
+        self.recording_active = False
+
+    def process_recording_frame(self, frame: Any, human_detected: bool, reason: str = "human_detected", subject: str = "") -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """
+        Drives the event recording state machine:
+        - Human detected: extends active event or triggers a new event with pre-roll.
+        - Human leaves: starts grace period (inactivity timeout, default 5s).
+        - Ends clip after grace period of absence or max duration cap (60s).
+        Returns: (is_new_event, completed_clip_dict_or_None)
+        """
+        now = time.time()
+        is_new_event = False
+        completed_clip = None
+
+        if human_detected:
+            self.last_human_seen_time = now
+            if not self.recording_active:
+                self.recording_active = True
+                self.event_start_time = now
+                self.current_event_reason = reason
+                self.current_event_subject = subject or ""
+                # Pre-roll: seed active clip with the last 3-5 seconds
+                self.active_event_frames = list(self.pre_roll_buffer)
+                is_new_event = True
+                logger.info(f"[Video Recording] Event started ({reason}: {subject or 'Visitor'}). Seeded {len(self.active_event_frames)} pre-roll frames.")
+            else:
+                if subject and not self.current_event_subject:
+                    self.current_event_subject = subject
+
+        if self.recording_active:
+            if frame is not None:
+                self.active_event_frames.append(frame.copy())
+
+            silence_time = now - self.last_human_seen_time
+            clip_duration = now - self.event_start_time
+
+            # End condition 1: Inactivity Grace Period (e.g. 5 seconds of silence)
+            # End condition 2: Max Duration Safety Cap (e.g. 60 seconds)
+            should_close = False
+            close_reason = ""
+            if silence_time >= self.grace_period_seconds:
+                should_close = True
+                close_reason = f"Grace period expired ({silence_time:.1f}s silence)"
+            elif clip_duration >= self.max_clip_seconds:
+                should_close = True
+                close_reason = f"Max clip cap reached ({clip_duration:.1f}s)"
+
+            if should_close:
+                logger.info(f"[Video Recording] Event ended: {close_reason}. Total clip length: {clip_duration:.1f}s.")
+                if self.edge_video_recording and len(self.active_event_frames) >= 5:
+                    clip_bytes = self._encode_frames_to_mp4(self.active_event_frames)
+                    if clip_bytes:
+                        completed_clip = {
+                            "clip_bytes": clip_bytes,
+                            "duration": round(clip_duration, 1),
+                            "trigger_reason": self.current_event_reason,
+                            "recognized_name": self.current_event_subject,
+                        }
+                else:
+                    logger.debug("[Privacy Mode] Event ended without upload. Wiping active frames.")
+
+                self.active_event_frames.clear()
+                # If human is still present (split at max cap), continue recording next segment
+                if human_detected:
+                    self.recording_active = True
+                    self.event_start_time = now
+                    self.last_human_seen_time = now
+                else:
+                    self.recording_active = False
+        else:
+            # Standby: keep rolling pre-roll buffer in memory
+            if frame is not None:
+                self.pre_roll_buffer.append(frame.copy())
+
+        return is_new_event, completed_clip
+
+    def _encode_frames_to_mp4(self, frames: List[Any]) -> Optional[bytes]:
+        """Encodes frame list into in-memory MP4 video bytes."""
+        if not frames:
+            return None
+        if not HAS_OPENCV:
+            # Synthetic MP4 bytes for test/mock simulation environments
+            return b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isommp42\x00\x00\x00\x08free" + bytes([0]*1024)
+
+        h, w = frames[0].shape[:2]
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+                temp_path = tf.name
+            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+            out = cv2.VideoWriter(temp_path, fourcc, 10.0, (w, h))
+            for f in frames:
+                out.write(f)
+            out.release()
+
+            with open(temp_path, "rb") as f:
+                return f.read()
+        except Exception as e:
+            logger.error(f"Failed to encode MP4 video clip: {e}")
+            return None
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except Exception:
+                    pass
 
     def _parse_source(self, source: Any) -> Any:
         """Parse source into int (for /dev/videoN or device index) or str for URL."""
@@ -238,25 +376,41 @@ class EdgeCamera:
         logger.info(f"Synchronization complete: {len(self.profiles)} active face profile(s) ready.")
 
     def _save_cached_profiles(self):
-        """Persist profile metadata to ~/.omnihome/face_profiles.json."""
+        """Persist profile metadata to SQLite DB and ~/.omnihome/face_profiles.json."""
+        clean_profiles = []
+        for p in self.profiles.values():
+            p_copy = dict(p)
+            if "photo_url" in p_copy and len(str(p_copy["photo_url"])) > 500:
+                p_copy["photo_url"] = ""
+            clean_profiles.append(p_copy)
+
+        if self.db is not None:
+            try:
+                self.db.sync_profiles(clean_profiles)
+            except Exception as e:
+                logger.debug(f"Failed to persist profiles to SQLite: {e}")
+
         try:
             if not STORAGE_DIR.exists():
                 STORAGE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
             cache_file = STORAGE_DIR / "face_profiles.json"
-            clean_profiles = []
-            for p in self.profiles.values():
-                p_copy = dict(p)
-                # Don't persist huge base64 photos in edge json
-                if "photo_url" in p_copy and len(str(p_copy["photo_url"])) > 500:
-                    p_copy["photo_url"] = ""
-                clean_profiles.append(p_copy)
             with open(cache_file, "w", encoding="utf-8") as f:
                 json.dump(clean_profiles, f, indent=2)
         except Exception as e:
-            logger.debug(f"Failed to cache face profiles: {e}")
+            logger.debug(f"Failed to cache face profiles to json: {e}")
 
     def _load_cached_profiles(self):
-        """Restore cached face profiles on startup."""
+        """Restore cached face profiles on startup from SQLite or JSON."""
+        if self.db is not None:
+            try:
+                db_profiles = self.db.get_profiles()
+                if db_profiles:
+                    for p in db_profiles:
+                        self.enroll_profile(p)
+                    return
+            except Exception as e:
+                logger.debug(f"Failed to load cached profiles from SQLite: {e}")
+
         cache_file = STORAGE_DIR / "face_profiles.json"
         if cache_file.exists():
             try:
@@ -266,7 +420,7 @@ class EdgeCamera:
                         for p in cached:
                             self.enroll_profile(p)
             except Exception as e:
-                logger.debug(f"Failed to load cached face profiles: {e}")
+                logger.debug(f"Failed to load cached face profiles from json: {e}")
 
     # ==================== CAMERA HARDWARE LIFECYCLE ====================
 
@@ -520,14 +674,20 @@ class EdgeCamera:
 
         return annotated
 
+    FALLBACK_JPEG_B64 = (
+        "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHB"
+        "wgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/9oA"
+        "CEBAAA/AL8A/9k="
+    )
+
     def encode_to_base64(self, frame: Any, quality: int = 75) -> str:
         """Encode an OpenCV BGR frame into a Base64 data URL."""
         if not HAS_OPENCV or frame is None:
-            return ""
+            return self.FALLBACK_JPEG_B64
 
         success, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
         if not success:
-            return ""
+            return self.FALLBACK_JPEG_B64
 
         b64 = base64.b64encode(buffer).decode("utf-8")
         return f"data:image/jpeg;base64,{b64}"
@@ -575,7 +735,8 @@ class EdgeCamera:
             "id": f"snap-{uuid.uuid4().hex[:8]}",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "data_url": data_url,
-            "source": f"CAM-EDGE-{self.hub_id}",
+            "source": self.camera_id,
+            "camera_id": self.camera_id,
             "width": w,
             "height": h,
             "face_detected": len(detections) > 0,
@@ -618,7 +779,7 @@ class EdgeCamera:
                         "profile_id": prof_id,
                         "name": prof["name"],
                         "confidence": det["confidence"],
-                        "camera_id": f"CAM-EDGE-{self.hub_id}",
+                        "camera_id": self.camera_id,
                         "action_device_id": prof.get("action_device_id"),
                         "action_type": prof.get("action_type"),
                         "action_label": prof.get("action_label"),

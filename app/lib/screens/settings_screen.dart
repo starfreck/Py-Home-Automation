@@ -14,17 +14,75 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late TextEditingController _urlController;
   bool _isTesting = false;
   String? _testResult;
+  String _selectedVoice = 'af_heart';
+  late TextEditingController _ttsEndpointController;
+  bool _isSavingVoice = false;
+
+  final List<Map<String, String>> _kokoroVoices = const [
+    {'id': 'af_heart', 'name': 'Heart (af_heart) - Flagship Natural', 'gender': 'Female', 'accent': 'US'},
+    {'id': 'af_bella', 'name': 'Bella (af_bella) - Warm & Conversational', 'gender': 'Female', 'accent': 'US'},
+    {'id': 'af_nicole', 'name': 'Nicole (af_nicole) - Crisp & Clear', 'gender': 'Female', 'accent': 'US'},
+    {'id': 'af_aoede', 'name': 'Aoede (af_aoede) - Melodic & Soft', 'gender': 'Female', 'accent': 'US'},
+    {'id': 'af_kore', 'name': 'Kore (af_kore) - Direct & Focused', 'gender': 'Female', 'accent': 'US'},
+    {'id': 'af_nova', 'name': 'Nova (af_nova) - Energetic & Bright', 'gender': 'Female', 'accent': 'US'},
+    {'id': 'af_sky', 'name': 'Sky (af_sky) - Airy & Gentle', 'gender': 'Female', 'accent': 'US'},
+    {'id': 'af_alloy', 'name': 'Alloy (af_alloy) - Modern Assistant', 'gender': 'Female', 'accent': 'US'},
+    {'id': 'am_adam', 'name': 'Adam (am_adam) - Deep & Authoritative', 'gender': 'Male', 'accent': 'US'},
+    {'id': 'am_echo', 'name': 'Echo (am_echo) - Natural & Clear', 'gender': 'Male', 'accent': 'US'},
+    {'id': 'am_eric', 'name': 'Eric (am_eric) - Friendly & Casual', 'gender': 'Male', 'accent': 'US'},
+    {'id': 'am_michael', 'name': 'Michael (am_michael) - Warm Broadcast', 'gender': 'Male', 'accent': 'US'},
+    {'id': 'am_onyx', 'name': 'Onyx (am_onyx) - Deep Baritone', 'gender': 'Male', 'accent': 'US'},
+    {'id': 'bf_alice', 'name': 'Alice (bf_alice) - Refined British RP', 'gender': 'Female', 'accent': 'UK'},
+    {'id': 'bf_emma', 'name': 'Emma (bf_emma) - Polite & Warm', 'gender': 'Female', 'accent': 'UK'},
+    {'id': 'bm_george', 'name': 'George (bm_george) - Classic British', 'gender': 'Male', 'accent': 'UK'},
+    {'id': 'bm_fable', 'name': 'Fable (bm_fable) - Narrative & Rich', 'gender': 'Male', 'accent': 'UK'},
+  ];
 
   @override
   void initState() {
     super.initState();
     final provider = context.read<HomeProvider>();
     _urlController = TextEditingController(text: provider.baseUrl);
+    _ttsEndpointController = TextEditingController(text: 'http://localhost:8880/v1/audio/speech');
+    _loadVoiceSettings(provider);
+  }
+
+  void _loadVoiceSettings(HomeProvider provider) async {
+    final s = await provider.gateway.fetchSettings();
+    if (s != null && mounted) {
+      setState(() {
+        if (s['tts_voice'] is String && (s['tts_voice'] as String).isNotEmpty) {
+          _selectedVoice = s['tts_voice'];
+        }
+        if (s['tts_endpoint'] is String && (s['tts_endpoint'] as String).isNotEmpty) {
+          _ttsEndpointController.text = s['tts_endpoint'];
+        }
+      });
+    }
+  }
+
+  void _saveVoiceSettings(HomeProvider provider) async {
+    setState(() => _isSavingVoice = true);
+    final ok = await provider.gateway.updateSettings({
+      'tts_provider': 'kokoro',
+      'tts_voice': _selectedVoice,
+      'tts_endpoint': _ttsEndpointController.text.trim(),
+    });
+    if (mounted) {
+      setState(() => _isSavingVoice = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(ok ? 'Kokoro-82M voice saved: $_selectedVoice' : 'Failed to save voice settings'),
+          backgroundColor: ok ? AppTheme.accentGreen : Colors.redAccent,
+        ),
+      );
+    }
   }
 
   @override
   void dispose() {
     _urlController.dispose();
+    _ttsEndpointController.dispose();
     super.dispose();
   }
 
@@ -211,6 +269,96 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  Widget _buildKokoroVoiceCard(HomeProvider provider) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppTheme.card,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: AppTheme.cardBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.record_voice_over_rounded, size: 20, color: AppTheme.accentAmber),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Kokoro-82M Voice Synthesis',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: AppTheme.textMain),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Configure your preferred Kokoro-82M neural TTS voice and server endpoint.',
+            style: TextStyle(fontSize: 12, color: AppTheme.textMuted),
+          ),
+          const SizedBox(height: 14),
+          DropdownButtonFormField<String>(
+            value: _kokoroVoices.any((v) => v['id'] == _selectedVoice) ? _selectedVoice : 'af_heart',
+            decoration: InputDecoration(
+              labelText: 'Kokoro Voice Profile',
+              filled: true,
+              fillColor: AppTheme.surface,
+              prefixIcon: const Icon(Icons.mic_rounded, size: 18, color: AppTheme.textDim),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+            dropdownColor: AppTheme.card,
+            items: _kokoroVoices.map((v) {
+              return DropdownMenuItem<String>(
+                value: v['id'],
+                child: Text(
+                  v['name']!,
+                  style: const TextStyle(fontSize: 12, color: AppTheme.textMain),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              );
+            }).toList(),
+            onChanged: (val) {
+              if (val != null) setState(() => _selectedVoice = val);
+            },
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _ttsEndpointController,
+            style: const TextStyle(fontSize: 13, color: AppTheme.textMain),
+            decoration: InputDecoration(
+              labelText: 'Kokoro TTS Endpoint',
+              hintText: 'http://localhost:8880/v1/audio/speech',
+              prefixIcon: const Icon(Icons.dns_rounded, size: 18, color: AppTheme.textDim),
+              filled: true,
+              fillColor: AppTheme.surface,
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.accentAmber,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                padding: const EdgeInsets.symmetric(vertical: 12),
+              ),
+              onPressed: _isSavingVoice ? null : () => _saveVoiceSettings(provider),
+              icon: _isSavingVoice
+                  ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black))
+                  : const Icon(Icons.check_rounded, size: 18, color: Colors.black),
+              label: Text(
+                _isSavingVoice ? 'Saving Voice...' : 'Save Voice Profile',
+                style: const TextStyle(fontWeight: FontWeight.w700, color: Colors.black),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildTelemetryCard(HomeProvider provider, dynamic status) {
     return Container(
       padding: const EdgeInsets.all(16),
@@ -388,6 +536,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 _buildAccountCard(provider),
                                 const SizedBox(height: 16),
                                 _buildGatewayCard(provider),
+                                const SizedBox(height: 16),
+                                _buildKokoroVoiceCard(provider),
                               ],
                             ),
                           ),
@@ -418,6 +568,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       _buildAccountCard(provider),
                       const SizedBox(height: 16),
                       _buildGatewayCard(provider),
+                      const SizedBox(height: 16),
+                      _buildKokoroVoiceCard(provider),
                       const SizedBox(height: 16),
                       _buildTelemetryCard(provider, status),
                       const SizedBox(height: 16),

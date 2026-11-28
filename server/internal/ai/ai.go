@@ -130,6 +130,35 @@ func (s *Service) queryConfiguredAI(ctx context.Context, settings model.Settings
 		return s.queryAnthropic(ctx, apiURL, apiKey, modelName, prompt, devices)
 	}
 
+	// Ollama local AI server (OpenAI compatibility endpoint)
+	if provider == "ollama" {
+		if modelName == "" {
+			modelName = "llama3"
+		}
+		if apiURL == "" {
+			apiURL = "http://localhost:11434/v1/chat/completions"
+		} else if !strings.Contains(apiURL, "/chat/completions") && !strings.Contains(apiURL, "/api/") {
+			apiURL = strings.TrimRight(apiURL, "/")
+			if strings.HasSuffix(apiURL, "/v1") {
+				apiURL += "/chat/completions"
+			} else {
+				apiURL += "/v1/chat/completions"
+			}
+		}
+		return s.queryOpenAICompatible(ctx, apiURL, apiKey, modelName, prompt, devices)
+	}
+
+	// Custom HTTP endpoint (OpenAI chat/completions compatible)
+	if provider == "custom" {
+		if apiURL == "" {
+			return AIResponse{}, fmt.Errorf("custom AI provider requires api_url configured")
+		}
+		if modelName == "" {
+			modelName = "custom-llm"
+		}
+		return s.queryOpenAICompatible(ctx, apiURL, apiKey, modelName, prompt, devices)
+	}
+
 	return AIResponse{}, fmt.Errorf("unsupported or unconfigured provider: %s", provider)
 }
 

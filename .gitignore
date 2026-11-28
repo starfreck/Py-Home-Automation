@@ -3,6 +3,8 @@ pyhome
 server/pyhome
 omnihome
 server/omnihome
+omnihome-server
+server/omnihome-server
 rustfs
 server/rustfs
 *.exe
@@ -31,10 +33,16 @@ Thumbs.db
 
 # Build artifacts
 server/bin/
-bin/
+bin/*
 !bin/omnihome-edge
 
 # Agent & CLI internal workspace directories
 .gemini/
 .agents/
 .opencode/
+.codegraph/
+.omnihome-data/
+*.db
+*.db-wal
+*.db-shm
+server/models/

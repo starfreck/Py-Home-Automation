@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -158,12 +159,44 @@ func (c *Client) UploadProfilePhoto(ctx context.Context, userID, profileID strin
 }
 
 // UploadArchivedActivities stores 24h-old activity ledgers partitioned by date into RustFS.
+// If an archive already exists for that date, it merges and deduplicates activities.
 func (c *Client) UploadArchivedActivities(ctx context.Context, userID, dateStr string, jsonData []byte) (string, error) {
 	t, err := time.Parse("2006-01-02", dateStr)
 	if err != nil {
 		t = time.Now()
 	}
 	objectPath := formatPartitionPath(userID, "activities", t, "activities.json")
+
+	// Check if existing archive exists for date and merge
+	var incoming []map[string]any
+	if err := json.Unmarshal(jsonData, &incoming); err == nil && len(incoming) > 0 {
+		existingBytes, getErr := c.GetArchivedActivities(ctx, userID, dateStr)
+		if getErr == nil && len(existingBytes) > 0 {
+			var existing []map[string]any
+			if err := json.Unmarshal(existingBytes, &existing); err == nil && len(existing) > 0 {
+				seen := make(map[string]bool)
+				var merged []map[string]any
+				for _, item := range existing {
+					if id, ok := item["id"].(string); ok && id != "" {
+						seen[id] = true
+					}
+					merged = append(merged, item)
+				}
+				for _, item := range incoming {
+					if id, ok := item["id"].(string); ok && id != "" && seen[id] {
+						continue
+					}
+					if id, ok := item["id"].(string); ok && id != "" {
+						seen[id] = true
+					}
+					merged = append(merged, item)
+				}
+				if mergedData, err := json.MarshalIndent(merged, "", "  "); err == nil {
+					jsonData = mergedData
+				}
+			}
+		}
+	}
 
 	err = c.putObject(ctx, objectPath, jsonData, "application/json")
 	if err != nil {

@@ -16,16 +16,18 @@ import getpass
 import json
 import logging
 import os
+import platform
 import signal
+import socket
 import sys
 import time
 from typing import Optional
 import urllib.error
 import urllib.request
+import webbrowser
 
 from edge import config
 from edge.camera import EdgeCamera, HAS_OPENCV, FACE_CASCADE_PATH, EYE_CASCADE_PATH
-from edge.client import EdgeTunnelClient
 from edge.hardware import EdgeHardware, HAS_RPI_GPIO
 
 # Configure root logger
@@ -65,16 +67,11 @@ def _http_request(url: str, method: str = "GET", data: Optional[dict] = None, to
 
 # ===================== COMMAND: LOGIN =====================
 
-def cmd_login(args):
-    """Authenticate edge device to OmniHome Cloud."""
-    cloud_url = (args.cloud or config.get_cloud_url()).rstrip("/")
-    email = args.email
-    password = args.password
-    register_mode = args.register
-
-    print("\n" + "=" * 50)
-    print("      OmniHome Edge Device Authentication      ")
-    print("=" * 50)
+def _cmd_login_direct(args, cloud_url, email, password, register_mode):
+    """Fallback: Direct credential authentication."""
+    print("\n" + "=" * 55)
+    print("      OmniHome Edge Direct Credential Login      ")
+    print("=" * 55)
     print(f"Cloud Gateway: {cloud_url}\n")
 
     if not email:
@@ -102,11 +99,11 @@ def cmd_login(args):
             print("Login failed: Cloud server did not return a valid JWT.")
             sys.exit(1)
 
-        # Store credentials securely
         config.save_config({
             "cloud_url": cloud_url,
             "token": token,
             "user": user,
+            "fingerprint": config.get_machine_fingerprint(),
             "login_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         })
 
@@ -114,13 +111,115 @@ def cmd_login(args):
         print(f"  User ID:    {user.get('id')}")
         print(f"  User Name:  {user.get('name')}")
         print(f"  Email:      {user.get('email')}")
-        print(f"  Config:     ~/.omnihome/edge_config.json (Permissions: 0600)")
         print("\nYou can now start the edge daemon using:")
         print("  omnihome-edge start\n")
-
     except Exception as e:
         print(f"\n[ERROR] Authentication failed: {e}\n")
         sys.exit(1)
+
+
+def cmd_login(args):
+    """Authenticate edge device to OmniHome Cloud via Web Link authorization or direct credentials."""
+    cloud_url = (args.cloud or config.get_cloud_url()).rstrip("/")
+    email = args.email
+    password = args.password
+    register_mode = args.register
+
+    # Direct email/password authentication if explicitly provided via CLI arguments
+    if email or password:
+        _cmd_login_direct(args, cloud_url, email, password, register_mode)
+        return
+
+    # Interactive Browser Link Authorization Flow (RFC 8628 Device Authorization)
+    fingerprint = config.get_machine_fingerprint()
+    hostname = socket.gethostname()
+    platform_str = f"{platform.system()} ({platform.machine()})"
+
+    print("\n" + "=" * 65)
+    print("         OmniHome Edge Device Web Authentication         ")
+    print("=" * 65)
+    print(f"Cloud Gateway:        {cloud_url}")
+    print(f"Machine Fingerprint:  {fingerprint}")
+    print(f"System Node:          {hostname} • {platform_str}\n")
+
+    try:
+        init_res = _http_request(f"{cloud_url}/api/auth/device/code", method="POST", data={
+            "fingerprint": fingerprint,
+            "hostname": hostname,
+            "platform": platform_str,
+        })
+    except Exception as e:
+        print(f"[ERROR] Could not reach Cloud Gateway at {cloud_url}: {e}\n")
+        print("Tip: If you prefer email/password login, run: omnihome-edge login --email <email>")
+        sys.exit(1)
+
+    device_code = init_res.get("device_code")
+    user_code = init_res.get("user_code")
+    verify_url = init_res.get("verification_uri") or f"{cloud_url}/device?code={user_code}"
+    interval = init_res.get("interval", 2)
+    expires_in = init_res.get("expires_in", 300)
+
+    print(f"To link and enroll this edge hardware, open this link in your browser:")
+    print(f"\n   👉  {verify_url}\n")
+    print(f"Confirmation Code:    [ {user_code} ]")
+    print("-" * 65)
+    print("Opening browser automatically... Waiting for confirmation (Ctrl+C to cancel)...")
+
+    try:
+        webbrowser.open(verify_url)
+    except Exception:
+        pass
+
+    start_time = time.time()
+    spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    idx = 0
+
+    while time.time() - start_time < expires_in:
+        time.sleep(interval)
+        idx = (idx + 1) % len(spinner)
+        sys.stdout.write(f"\r{spinner[idx]} Waiting for browser approval on {verify_url}...")
+        sys.stdout.flush()
+
+        try:
+            poll_res = _http_request(f"{cloud_url}/api/auth/device/token", method="POST", data={
+                "device_code": device_code,
+            })
+            status = poll_res.get("status")
+            if status == "approved":
+                token = poll_res.get("token")
+                hub_id = poll_res.get("hub_id")
+                hub_name = poll_res.get("hub_name")
+                user = poll_res.get("user", {})
+
+                config.save_config({
+                    "cloud_url": cloud_url,
+                    "token": token,
+                    "user": user,
+                    "edge_id": hub_id,
+                    "edge_name": hub_name,
+                    "fingerprint": fingerprint,
+                    "login_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                })
+
+                sys.stdout.write("\r" + " " * 80 + "\r")
+                print("\n[SUCCESS] Edge device successfully authenticated & linked!")
+                print(f"  Hub Identifier: {hub_id}")
+                print(f"  Friendly Name:  {hub_name}")
+                print(f"  Tenant Account: {user.get('name')} <{user.get('email')}> (ID: {user.get('id')})")
+                print(f"  Config Saved:   ~/.omnihome/edge_config.json (0600)")
+                print("\nYou can now start the hardware daemon:")
+                print("  omnihome-edge start\n")
+                return
+            elif status == "expired":
+                sys.stdout.write("\r" + " " * 80 + "\r")
+                print("\n[EXPIRED] Authorization session expired. Please re-run 'omnihome-edge login'.\n")
+                sys.exit(1)
+        except Exception:
+            pass
+
+    sys.stdout.write("\r" + " " * 80 + "\r")
+    print("\n[TIMEOUT] Authorization timed out after 5 minutes.\n")
+    sys.exit(1)
 
 
 # ===================== COMMAND: LOGOUT =====================
@@ -389,6 +488,7 @@ def cmd_start(args):
 
     cloud_url = (args.cloud or config.get_cloud_url()).rstrip("/")
     hub_id = args.hub_id
+    hub_name = args.name
     mock_mode = args.mock
     interval = args.interval
 
@@ -397,15 +497,25 @@ def cmd_start(args):
     print("       OmniHome Edge Hardware Daemon Running        ")
     print("=" * 55)
     print(f"Tenant:         {user.get('name', 'User')} ({user.get('email', 'unknown')})")
+    print(f"Hub ID:         {hub_id or config.get_edge_id()}")
+    if hub_name:
+        print(f"Hub Name:       {hub_name}")
     print(f"Cloud Gateway:  {cloud_url}")
     print(f"Hardware Mode:  {'Virtual Mock' if mock_mode or not HAS_RPI_GPIO else 'Physical Raspberry Pi GPIO'}")
     print(f"Telemetry Rate: Every {interval} seconds")
     print("=" * 55 + "\n")
 
+    try:
+        from edge.client import EdgeTunnelClient
+    except ImportError as e:
+        logger.error(f"Cannot start tunnel daemon: {e}. Please run: pip install -r edge/requirements.txt")
+        sys.exit(1)
+
     client = EdgeTunnelClient(
         cloud_url=cloud_url,
         token=token,
         hub_id=hub_id,
+        hub_name=hub_name,
         mock_mode=mock_mode,
         telemetry_interval=interval,
     )
@@ -499,6 +609,7 @@ def build_parser():
     p_start = subparsers.add_parser("start", help="Start edge hardware daemon and reverse tunnel")
     p_start.add_argument("--cloud", help="Override Cloud Gateway URL")
     p_start.add_argument("--hub-id", help="Edge hardware hub identifier (default: host-based)")
+    p_start.add_argument("--name", help="Friendly edge hub name (e.g. 'Living Room Hub')")
     p_start.add_argument("--mock", action="store_true", help="Force virtual simulation mode")
     p_start.add_argument("--interval", type=int, default=3, help="Telemetry reporting interval (default: 3s)")
     p_start.set_defaults(func=cmd_start)

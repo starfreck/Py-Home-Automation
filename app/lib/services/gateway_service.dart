@@ -499,4 +499,30 @@ class GatewayService {
       return false;
     }
   }
+
+  Future<Map<String, dynamic>?> fetchSettings() async {
+    try {
+      final res = await http.get(
+        Uri.parse('$baseUrl/api/settings'),
+        headers: authHeaders,
+      );
+      if (res.statusCode == 200) {
+        return json.decode(res.body) as Map<String, dynamic>;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<bool> updateSettings(Map<String, dynamic> settings) async {
+    try {
+      final res = await http.post(
+        Uri.parse('$baseUrl/api/settings'),
+        headers: authHeaders,
+        body: json.encode(settings),
+      );
+      return res.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
 }

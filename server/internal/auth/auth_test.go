@@ -5,6 +5,7 @@ import (
 )
 
 func TestAuthService(t *testing.T) {
+	t.Setenv("DATA_DIR", t.TempDir())
 	as := NewAuthService()
 
 	// 1. Default seeded admin exists and can login

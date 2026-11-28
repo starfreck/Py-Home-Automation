@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -122,5 +123,23 @@ func TestRustFSStorageMultiTenantIsolation(t *testing.T) {
 	_, errBAct := client.GetArchivedActivities(ctx, userB, "2026-10-12")
 	if errBAct == nil {
 		t.Fatalf("CRITICAL SECURITY VULNERABILITY: User B accessed User A's archived activities!")
+	}
+
+	// 8. Test multi-run archival merge on same date
+	actJSON2 := []byte(`[{"id":"act-2","message":"Door unlocked"}]`)
+	_, err = client.UploadArchivedActivities(ctx, userA, "2026-10-12", actJSON2)
+	if err != nil {
+		t.Fatalf("failed second archive run: %v", err)
+	}
+	mergedAct, err := client.GetArchivedActivities(ctx, userA, "2026-10-12")
+	if err != nil {
+		t.Fatalf("failed to read merged activities: %v", err)
+	}
+	var mergedList []map[string]any
+	if err := json.Unmarshal(mergedAct, &mergedList); err != nil {
+		t.Fatalf("failed to unmarshal merged activities: %v", err)
+	}
+	if len(mergedList) != 2 {
+		t.Fatalf("expected 2 merged activities, got %d", len(mergedList))
 	}
 }

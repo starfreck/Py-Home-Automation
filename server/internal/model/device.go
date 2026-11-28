@@ -13,14 +13,17 @@ type User struct {
 
 // HubNode represents a registered Edge Raspberry Pi or hardware client connected via CLI.
 type HubNode struct {
-	ID        string    `json:"id"`
-	UserID    string    `json:"user_id"`
-	Name      string    `json:"name"`
-	Online    bool      `json:"online"`
-	LastSeen  time.Time `json:"last_seen"`
-	Pins      []int     `json:"pins"`
-	IsMock    bool      `json:"is_mock"`
-	Hostname  string    `json:"hostname"`
+	ID          string    `json:"id"`
+	UserID      string    `json:"user_id"`
+	Name        string    `json:"name"`
+	Location    string    `json:"location,omitempty"`
+	Fingerprint string    `json:"fingerprint,omitempty"`
+	Online      bool      `json:"online"`
+	LastSeen    time.Time `json:"last_seen"`
+	Pins        []int     `json:"pins"`
+	IsMock      bool      `json:"is_mock"`
+	Hostname    string    `json:"hostname"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // DeviceType defines the classification of home devices.
@@ -91,6 +94,29 @@ type Settings struct {
 	CameraSource       string  `json:"camera_source"`
 	BiometricThreshold float64 `json:"biometric_threshold"`
 	TelemetryInterval  int     `json:"telemetry_interval"`
+	AutoSpeechReply    bool    `json:"auto_speech_reply"`
+	TTSProvider        string  `json:"tts_provider"` // "kokoro", "browser"
+	TTSVoice           string  `json:"tts_voice"`    // e.g. "af_heart"
+	TTSEndpoint        string  `json:"tts_endpoint"` // e.g. "http://localhost:8880/v1/audio/speech"
+	TTSModel           string  `json:"tts_model"`    // "kokoro"
+	TTSSpeed           float64 `json:"tts_speed"`    // 1.0
+	EdgeVideoRecording bool    `json:"edge_video_recording"`   // Upload event clip to server when human detected
+	RecordingClipSeconds int   `json:"recording_clip_seconds"` // e.g. 8 seconds
+	ServerVisionEnabled  bool  `json:"server_vision_enabled"`  // Offload face recognition to server AI
+}
+
+// VideoRecording represents an event clip recorded during human presence.
+type VideoRecording struct {
+	ID              string    `json:"id"`
+	UserID          string    `json:"user_id"`
+	Timestamp       time.Time `json:"timestamp"`
+	DurationSeconds float64   `json:"duration_seconds"`
+	FilePath        string    `json:"file_path"`
+	FileURL         string    `json:"file_url"`
+	CameraID        string    `json:"camera_id"`
+	TriggerReason   string    `json:"trigger_reason"` // "human_detected", "face_recognized"
+	RecognizedName  string    `json:"recognized_name,omitempty"`
+	FileSize        int64     `json:"file_size"`
 }
 
 // ActivityItem represents an entry in the system activity and audit ledger.
@@ -103,6 +129,20 @@ type ActivityItem struct {
 	Source    string    `json:"source"`   // "web", "voice", "gpio", "camera", "edge-cli"
 }
 
+// Camera represents a configurable video surveillance feed in the home.
+type Camera struct {
+	ID            string    `json:"id"`
+	UserID        string    `json:"user_id"`
+	HubID         string    `json:"hub_id,omitempty"` // ID of the edge hub hosting this camera
+	Name          string    `json:"name"`             // e.g. "Front Door", "Backyard"
+	Room          string    `json:"room"`             // e.g. "Entrance", "Backyard"
+	Source        string    `json:"source"`           // "/dev/video0", "rtsp://...", "http://...", "mock"
+	Enabled       bool      `json:"enabled"`
+	FaceDetection bool      `json:"face_detection"`
+	Recording     bool      `json:"recording"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
 // CameraSnapshot represents a frame captured from edge surveillance feeds.
 type CameraSnapshot struct {
 	ID             string    `json:"id"`
@@ -111,6 +151,7 @@ type CameraSnapshot struct {
 	DataURL        string    `json:"data_url,omitempty"`
 	StoragePath    string    `json:"storage_path,omitempty"`
 	StorageURL     string    `json:"storage_url,omitempty"`
+	CameraID       string    `json:"camera_id,omitempty"`
 	Source         string    `json:"source"`
 	Width          int       `json:"width"`
 	Height         int       `json:"height"`

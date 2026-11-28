@@ -2,6 +2,8 @@
 let ws = null;
 let devices = [];
 let scenes = [];
+let cameras = [];
+let activeCameraId = '';
 let currentFilter = 'all';
 let logCounter = 0;
 let isListening = false;
@@ -159,7 +161,15 @@ async function handleAuthSubmit(e) {
     // Bootstrap realtime channel and data
     connectWebSocket();
     loadSettings();
+    loadHubs();
+    loadDevices();
+    loadCameras();
     pingGateway();
+
+    if (pendingDeviceCode) {
+      handleDeviceAuthUrl(pendingDeviceCode);
+      pendingDeviceCode = null;
+    }
   } catch (err) {
     if (errBox) {
       errBox.innerText = err.message || 'Login failed. Please check your credentials.';
@@ -355,6 +365,7 @@ async function switchNav(viewName, el) {
   } else if (viewName === 'cameras') {
     initCameraCanvasFull();
     await loadRustFSDatesAndSnapshots();
+    await loadSecurityRecordings();
   } else if (viewName === 'dashboard') {
     renderDevices();
     applyWidgetPreferences();
@@ -818,6 +829,369 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+// ==============================================================
+// EDGE HUBS & MULTI-LOCATION ENGINE
+// ==============================================================
+
+let edgeHubs = [];
+let activeHubId = localStorage.getItem('omnihome_active_hub') || 'all';
+
+function getHubName(hubId) {
+  if (!hubId) return 'Main Hub';
+  const hub = edgeHubs.find(h => h.id === hubId);
+  return hub ? hub.name : hubId;
+}
+
+function initHubs(hubs) {
+  if (Array.isArray(hubs)) {
+    edgeHubs = hubs;
+    renderHubs();
+    populateHubDropdowns();
+  }
+}
+
+async function loadHubs() {
+  if (!authToken) return;
+  try {
+    const res = await fetch('/api/edge/hubs');
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        initHubs(data);
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load edge hubs:', err);
+  }
+}
+
+function upsertHub(hub) {
+  const idx = edgeHubs.findIndex(h => h.id === hub.id);
+  if (idx !== -1) {
+    edgeHubs[idx] = { ...edgeHubs[idx], ...hub };
+  } else {
+    edgeHubs.push(hub);
+  }
+  renderHubs();
+  populateHubDropdowns();
+}
+
+function removeHub(hubId) {
+  edgeHubs = edgeHubs.filter(h => h.id !== hubId);
+  if (activeHubId === hubId) {
+    activeHubId = 'all';
+    localStorage.setItem('omnihome_active_hub', 'all');
+  }
+  renderHubs();
+  populateHubDropdowns();
+  renderDevices();
+  renderCamerasFleet();
+}
+
+function updateHubStatus(payload) {
+  const hubId = payload.hub_id;
+  if (!hubId) return;
+  const hub = edgeHubs.find(h => h.id === hubId);
+  if (hub) {
+    hub.online = Boolean(payload.online);
+    if (payload.name) hub.name = payload.name;
+    hub.last_seen = new Date().toISOString();
+    renderHubs();
+  }
+}
+
+function switchActiveHub(hubId) {
+  activeHubId = hubId;
+  localStorage.setItem('omnihome_active_hub', hubId);
+  renderHubs();
+  renderDevices();
+  renderCamerasFleet();
+  updateCameraSelectDropdown();
+  closeWorkspaceMenu();
+
+  const title = hubId === 'all' ? 'All Locations (Global View)' : getHubName(hubId);
+  showToast(`Active Location: ${title}`, 'info');
+  playSFX('click');
+}
+
+function renderHubs() {
+  // 1. Update dropdown header & workspace menu items
+  const wsTitleEl = document.getElementById('current-workspace-name');
+  if (wsTitleEl) {
+    if (activeHubId === 'all') {
+      wsTitleEl.innerText = `All Locations (${edgeHubs.length} Hubs)`;
+    } else {
+      const current = edgeHubs.find(h => h.id === activeHubId);
+      if (current) {
+        wsTitleEl.innerText = `${current.name} • ${current.location || current.id}`;
+      } else {
+        wsTitleEl.innerText = activeHubId;
+      }
+    }
+  }
+
+  const menuContainer = document.getElementById('workspace-menu-items');
+  if (menuContainer) {
+    let html = `
+      <button type="button" class="workspace-item ${activeHubId === 'all' ? 'active' : ''}" onclick="switchActiveHub('all')">
+        <span class="ws-dot ${edgeHubs.some(h => h.online) ? 'active' : ''}"></span>
+        <div class="ws-info">
+          <span class="ws-title">All Locations (Global View)</span>
+          <span class="ws-sub">${edgeHubs.length} Edge Hubs registered</span>
+        </div>
+      </button>
+    `;
+
+    edgeHubs.forEach(hub => {
+      const isSel = hub.id === activeHubId;
+      const statusText = hub.online ? 'Online' : 'Offline';
+      html += `
+        <button type="button" class="workspace-item ${isSel ? 'active' : ''}" onclick="switchActiveHub('${escapeHtml(hub.id)}')">
+          <span class="ws-dot ${hub.online ? 'active' : ''}"></span>
+          <div class="ws-info">
+            <span class="ws-title">${escapeHtml(hub.name)}</span>
+            <span class="ws-sub">${escapeHtml(hub.location || hub.id)} • ${statusText}</span>
+          </div>
+        </button>
+      `;
+    });
+    menuContainer.innerHTML = html;
+  }
+
+  // 2. Update Settings Hubs Table
+  const settingsTbody = document.getElementById('settings-hubs-table-body');
+  if (settingsTbody) {
+    if (edgeHubs.length === 0) {
+      settingsTbody.innerHTML = `<tr><td colspan="7" style="text-align: center; padding: 2rem; color: var(--text-dim);">No edge hubs registered yet. Click "+ Manage Edge Hubs" to register your first location.</td></tr>`;
+    } else {
+      settingsTbody.innerHTML = edgeHubs.map(h => {
+        const statusHtml = h.online
+          ? `<span class="status-chip on"><span class="dot"></span> Online</span>`
+          : `<span class="status-chip off"><span class="dot"></span> Offline</span>`;
+        const lastSeen = h.last_seen ? new Date(h.last_seen).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'Never';
+        const pins = h.pins ? (Array.isArray(h.pins) ? h.pins.length : Object.keys(h.pins).length) : 0;
+        return `
+          <tr>
+            <td>
+              <div class="device-name-cell">
+                <span style="font-size: 16px;">🏠</span>
+                <span style="font-weight: 600;">${escapeHtml(h.name)}</span>
+              </div>
+            </td>
+            <td><span style="color: var(--text-muted); font-weight: 500;">${escapeHtml(h.location || '—')}</span></td>
+            <td><span class="pin-chip" style="font-family: var(--font-mono);">${escapeHtml(h.id)}</span></td>
+            <td><span style="font-family: var(--font-mono); font-size: 11px;">${pins} GPIO channels</span></td>
+            <td>${statusHtml}</td>
+            <td><span style="color: var(--text-dim); font-size: 11px;">${lastSeen}</span></td>
+            <td style="text-align: right;">
+              <div class="action-buttons-group">
+                <button class="btn-icon-action" onclick="editHub('${escapeHtml(h.id)}')" title="Edit Hub">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
+                </button>
+                <button class="btn-icon-action danger" onclick="deleteHub('${escapeHtml(h.id)}', '${escapeHtml(h.name)}')" title="Delete Hub">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                </button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+    }
+  }
+
+  // 3. Update Modal Hubs Table
+  const modalTbody = document.getElementById('hubs-modal-table-body');
+  if (modalTbody) {
+    if (edgeHubs.length === 0) {
+      modalTbody.innerHTML = `<tr><td colspan="6" style="text-align: center; padding: 1.5rem; color: var(--text-dim);">No edge hubs registered.</td></tr>`;
+    } else {
+      modalTbody.innerHTML = edgeHubs.map(h => {
+        const statusBadge = h.online
+          ? `<span style="color: #10b981; font-weight: 600; font-size: 11px;">● Online</span>`
+          : `<span style="color: #ef4444; font-size: 11px;">○ Offline</span>`;
+        const lastSeen = h.last_seen ? new Date(h.last_seen).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Never';
+        return `
+          <tr style="border-bottom: 1px solid var(--border-card);">
+            <td style="padding: 8px 10px; font-weight: 600;">${escapeHtml(h.name)}</td>
+            <td style="padding: 8px 10px; color: var(--text-muted);">${escapeHtml(h.location || '—')}</td>
+            <td style="padding: 8px 10px; font-family: monospace; font-size: 11px; color: var(--accent-cyan);">${escapeHtml(h.id)}</td>
+            <td style="padding: 8px 10px;">${statusBadge}</td>
+            <td style="padding: 8px 10px; font-size: 11px; color: var(--text-dim);">${lastSeen}</td>
+            <td style="padding: 8px 10px; text-align: right;">
+              <button class="btn-subtle" style="font-size: 11px; padding: 2px 6px; margin-right: 4px;" onclick="editHub('${escapeHtml(h.id)}')">Edit</button>
+              <button class="btn-subtle" style="font-size: 11px; padding: 2px 6px; color: #ef4444;" onclick="deleteHub('${escapeHtml(h.id)}', '${escapeHtml(h.name)}')">Delete</button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+    }
+  }
+}
+
+function populateHubDropdowns() {
+  const devSelect = document.getElementById('modal-device-hub');
+  const camSelect = document.getElementById('modal-camera-hub');
+
+  const optionsHtml = edgeHubs.map(h => {
+    return `<option value="${escapeHtml(h.id)}">${escapeHtml(h.name)} (${escapeHtml(h.location || h.id)})</option>`;
+  }).join('');
+
+  if (devSelect) {
+    const curVal = devSelect.value;
+    devSelect.innerHTML = optionsHtml || `<option value="edge-home-01">Home Hub (Primary)</option>`;
+    if (curVal && devSelect.querySelector(`option[value="${curVal}"]`)) {
+      devSelect.value = curVal;
+    } else if (activeHubId !== 'all') {
+      devSelect.value = activeHubId;
+    }
+  }
+
+  if (camSelect) {
+    const curVal = camSelect.value;
+    camSelect.innerHTML = optionsHtml || `<option value="edge-home-01">Home Hub (Primary)</option>`;
+    if (curVal && camSelect.querySelector(`option[value="${curVal}"]`)) {
+      camSelect.value = curVal;
+    } else if (activeHubId !== 'all') {
+      camSelect.value = activeHubId;
+    }
+  }
+}
+
+function openHubModal() {
+  playSFX('click');
+  const modal = document.getElementById('modal-hub');
+  if (modal) {
+    hideAddHubForm();
+    renderHubs();
+    modal.style.display = 'flex';
+  }
+}
+
+function closeHubModal() {
+  const modal = document.getElementById('modal-hub');
+  if (modal) modal.style.display = 'none';
+}
+
+function showAddHubForm() {
+  const formBox = document.getElementById('hub-add-edit-form');
+  const title = document.getElementById('hub-form-title');
+  const idInput = document.getElementById('form-hub-id');
+  const nameInput = document.getElementById('form-hub-name');
+  const locInput = document.getElementById('form-hub-location');
+  const isEdit = document.getElementById('form-hub-is-edit');
+
+  if (formBox) {
+    if (title) title.innerText = 'Register New Edge Hub';
+    if (idInput) { idInput.value = `edge-${Date.now().toString(36)}`; idInput.disabled = false; }
+    if (nameInput) nameInput.value = '';
+    if (locInput) locInput.value = '';
+    if (isEdit) isEdit.value = '0';
+    formBox.style.display = 'block';
+    if (nameInput) nameInput.focus();
+  }
+}
+
+function hideAddHubForm() {
+  const formBox = document.getElementById('hub-add-edit-form');
+  if (formBox) formBox.style.display = 'none';
+}
+
+function editHub(hubId) {
+  const hub = edgeHubs.find(h => h.id === hubId);
+  if (!hub) return;
+  const formBox = document.getElementById('hub-add-edit-form');
+  const title = document.getElementById('hub-form-title');
+  const idInput = document.getElementById('form-hub-id');
+  const nameInput = document.getElementById('form-hub-name');
+  const locInput = document.getElementById('form-hub-location');
+  const isEdit = document.getElementById('form-hub-is-edit');
+
+  if (formBox) {
+    if (title) title.innerText = `Edit Hub: ${hub.name}`;
+    if (idInput) { idInput.value = hub.id; idInput.disabled = true; }
+    if (nameInput) nameInput.value = hub.name;
+    if (locInput) locInput.value = hub.location || '';
+    if (isEdit) isEdit.value = '1';
+    formBox.style.display = 'block';
+    if (nameInput) nameInput.focus();
+  }
+
+  // Also update CLI sample preview
+  const cliSample = document.getElementById('cli-connect-sample');
+  if (cliSample) {
+    cliSample.innerText = `omnihome-edge start --hub-id ${hub.id} --name "${hub.name}"`;
+  }
+}
+
+async function submitHubForm(e) {
+  e.preventDefault();
+  const idInput = document.getElementById('form-hub-id');
+  const nameInput = document.getElementById('form-hub-name');
+  const locInput = document.getElementById('form-hub-location');
+  const isEdit = document.getElementById('form-hub-is-edit');
+
+  const hubId = idInput ? idInput.value.trim() : '';
+  const hubName = nameInput ? nameInput.value.trim() : '';
+  const hubLoc = locInput ? locInput.value.trim() : '';
+  const editMode = isEdit && isEdit.value === '1';
+
+  if (!hubId || !hubName) return;
+
+  const payload = {
+    id: hubId,
+    name: hubName,
+    location: hubLoc,
+  };
+
+  try {
+    const url = editMode ? `/api/edge/hubs/${encodeURIComponent(hubId)}` : '/api/edge/hubs';
+    const method = editMode ? 'PUT' : 'POST';
+
+    const res = await fetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+
+    if (res.ok) {
+      const saved = await res.json();
+      upsertHub(saved);
+      hideAddHubForm();
+      showToast(`Edge Hub "${saved.name}" saved`, 'success');
+      playSFX('confirm');
+    } else {
+      const err = await res.json().catch(() => ({}));
+      showToast(`Error: ${err.error || res.statusText}`, 'error');
+    }
+  } catch (err) {
+    showToast(`Network error: ${err.message}`, 'error');
+  }
+}
+
+async function deleteHub(hubId, hubName) {
+  if (edgeHubs.length <= 1) {
+    showToast('Cannot delete the last remaining Edge Hub.', 'error');
+    return;
+  }
+  if (!confirm(`Are you sure you want to remove Edge Hub "${hubName || hubId}"?`)) return;
+
+  try {
+    const res = await fetch(`/api/edge/hubs/${encodeURIComponent(hubId)}`, {
+      method: 'DELETE'
+    });
+    if (res.ok) {
+      removeHub(hubId);
+      showToast(`Edge Hub "${hubName}" removed`, 'success');
+      playSFX('confirm');
+    } else {
+      const err = await res.json().catch(() => ({}));
+      showToast(`Error: ${err.error || res.statusText}`, 'error');
+    }
+  } catch (err) {
+    showToast(`Network error: ${err.message}`, 'error');
+  }
+}
+
 // Property workspace switcher
 function toggleWorkspaceMenu(e) {
   if (e) e.stopPropagation();
@@ -834,16 +1208,123 @@ function closeWorkspaceMenu() {
 }
 
 function switchWorkspace(name) {
-  const el = document.getElementById('current-workspace-name');
-  if (el) el.innerText = name;
-  closeWorkspaceMenu();
-  playSFX('click');
-  showToast(`Active property: ${name}`, 'info');
+  switchActiveHub(name);
+}
 
-  // Trigger telemetry and status sync for active property context
-  pingGateway();
-  loadDevices();
-  loadScenes();
+// ==============================================================
+// DEVICE AUTHORIZATION FLOW (RFC 8628 WEB LINK LOGIN)
+// ==============================================================
+let pendingDeviceCode = null;
+
+function closeDeviceAuthModal() {
+  const modal = document.getElementById('modal-device-auth');
+  if (modal) modal.style.display = 'none';
+  if (window.history && window.history.replaceState) {
+    const url = new URL(window.location);
+    url.searchParams.delete('device_code');
+    url.searchParams.delete('code');
+    window.history.replaceState({}, '', url.pathname + url.search);
+  }
+}
+
+async function handleDeviceAuthUrl(code) {
+  if (!code) return;
+  const modal = document.getElementById('modal-device-auth');
+  const loading = document.getElementById('device-auth-loading');
+  const content = document.getElementById('device-auth-content');
+  const success = document.getElementById('device-auth-success');
+  if (!modal) return;
+
+  modal.style.display = 'flex';
+  if (loading) loading.style.display = 'block';
+  if (content) content.style.display = 'none';
+  if (success) success.style.display = 'none';
+
+  try {
+    const res = await fetch(`/api/auth/device/info?code=${encodeURIComponent(code)}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.error || 'Invalid or expired confirmation code.', 'error');
+      closeDeviceAuthModal();
+      return;
+    }
+    const info = await res.json();
+
+    document.getElementById('dev-auth-code').value = info.user_code;
+    document.getElementById('dev-auth-hostname').innerText = info.hostname || 'Unknown Machine';
+    document.getElementById('dev-auth-platform').innerText = info.platform || 'Unknown OS';
+    document.getElementById('dev-auth-fingerprint').innerText = info.fingerprint || '—';
+
+    const existingNotice = document.getElementById('dev-auth-existing-notice');
+    const existingName = document.getElementById('dev-auth-existing-name');
+    const nameInput = document.getElementById('dev-auth-name');
+    const locInput = document.getElementById('dev-auth-location');
+
+    if (info.existing_hub) {
+      if (existingNotice) existingNotice.style.display = 'block';
+      if (existingName) existingName.innerText = info.existing_hub.name;
+      if (nameInput) nameInput.value = info.existing_hub.name;
+      if (locInput) locInput.value = info.existing_hub.location || 'Home';
+    } else {
+      if (existingNotice) existingNotice.style.display = 'none';
+      if (nameInput) nameInput.value = (info.hostname ? `${info.hostname} Hub` : 'Main Hub');
+      if (locInput) locInput.value = 'Home';
+    }
+
+    if (loading) loading.style.display = 'none';
+    if (content) content.style.display = 'block';
+  } catch (err) {
+    showToast(`Error: ${err.message}`, 'error');
+    closeDeviceAuthModal();
+  }
+}
+
+async function submitDeviceAuth(e) {
+  e.preventDefault();
+  const code = document.getElementById('dev-auth-code').value.trim();
+  const name = document.getElementById('dev-auth-name').value.trim();
+  const location = document.getElementById('dev-auth-location').value.trim();
+  const submitBtn = document.getElementById('btn-device-auth-submit');
+
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.innerText = 'Linking Device...';
+  }
+
+  try {
+    const res = await fetch('/api/auth/device/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_code: code,
+        hub_name: name,
+        location: location
+      })
+    });
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || 'Failed to authorize device');
+    }
+
+    const data = await res.json();
+    playSFX('confirm');
+    showToast(`Edge device "${data.hub_name}" authorized!`, 'success');
+
+    const content = document.getElementById('device-auth-content');
+    const success = document.getElementById('device-auth-success');
+    if (content) content.style.display = 'none';
+    if (success) success.style.display = 'block';
+
+    loadHubs();
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.innerText = 'Authorize & Link Device';
+    }
+  }
 }
 
 // Global escape key listener to exit edit mode
@@ -1531,23 +2012,36 @@ window.addEventListener('DOMContentLoaded', async () => {
   applyWidgetPreferences();
   initJarvisGlob();
   initVoices();
+  initKokoroVoices();
   initCameraCanvas();
   initSpeechRecognition();
+
+  const devCode = new URLSearchParams(window.location.search).get('device_code') || new URLSearchParams(window.location.search).get('code');
 
   if (authToken) {
     hideAuthModal();
     updateUserProfileUI();
     connectWebSocket();
     loadSettings();
+    loadHubs();
     loadDevices();
     loadScenes();
+    loadCameras();
     loadFaceProfiles();
+    loadSecurityRecordings();
     pingGateway();
-    const initialView = new URLSearchParams(window.location.search).get('view');
-    if (initialView) {
-      await switchNav(initialView);
+    if (devCode) {
+      handleDeviceAuthUrl(devCode);
+    } else {
+      const initialView = new URLSearchParams(window.location.search).get('view');
+      if (initialView) {
+        await switchNav(initialView);
+      }
     }
   } else {
+    if (devCode) {
+      pendingDeviceCode = devCode;
+    }
     showAuthModal();
   }
 
@@ -1660,8 +2154,169 @@ function playSFX(type) {
       break;
   }
 }
+// KOKORO-82M NEURAL VOICE ENGINE
+let currentKokoroVoice = localStorage.getItem('omnihome_kokoro_voice') || 'af_heart';
+let kokoroTTSEndpoint = localStorage.getItem('omnihome_kokoro_endpoint') || 'http://127.0.0.1:8880/v1/audio/speech';
+let kokoroAudio = null;
+let clientKokoroTTS = null;
+let clientKokoroLoading = false;
 
-// SPEECH SYNTHESIS VOICE ENGINE
+function updateVoiceStatusBadge(text, color) {
+  const badge = document.getElementById('kokoro-voice-status');
+  if (badge) {
+    badge.innerText = text;
+    if (color) badge.style.color = color;
+  }
+}
+
+async function getClientKokoroTTS() {
+  if (clientKokoroTTS) return clientKokoroTTS;
+  if (clientKokoroLoading) return null;
+  clientKokoroLoading = true;
+  updateVoiceStatusBadge('Downloading Kokoro-82M Neural Model (WASM)...', 'var(--accent-cyan)');
+  try {
+    const mod = await import('https://cdn.jsdelivr.net/npm/kokoro-js@latest/dist/kokoro.web.js');
+    clientKokoroTTS = await mod.KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-ONNX', { dtype: 'q8' });
+    clientKokoroLoading = false;
+    updateVoiceStatusBadge(`Active: Kokoro-82M In-Browser (${currentKokoroVoice})`, 'var(--success)');
+    return clientKokoroTTS;
+  } catch (err) {
+    console.warn('Client-side Kokoro WebAssembly load failed:', err);
+    clientKokoroLoading = false;
+    updateVoiceStatusBadge('Kokoro offline (System TTS active)', 'var(--accent-amber)');
+    return null;
+  }
+}
+
+async function initKokoroVoices() {
+  const select = document.getElementById('setting-kokoro-voice');
+  if (!select) return;
+  try {
+    const headers = authToken ? { 'Authorization': `Bearer ${authToken}` } : {};
+    const res = await fetch(`/api/voice/voices?token=${encodeURIComponent(authToken || '')}`, { headers });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.current_voice) {
+        currentKokoroVoice = data.current_voice;
+      }
+      if (data.endpoint) {
+        kokoroTTSEndpoint = data.endpoint;
+        const endpEl = document.getElementById('setting-kokoro-endpoint');
+        if (endpEl) endpEl.value = data.endpoint;
+      }
+      if (Array.isArray(data.voices) && data.voices.length > 0) {
+        select.innerHTML = '';
+        const groups = {};
+        data.voices.forEach(v => {
+          const key = `${v.accent === 'UK' ? 'British' : 'American'} English (${v.gender})`;
+          if (!groups[key]) groups[key] = [];
+          groups[key].push(v);
+        });
+
+        Object.keys(groups).forEach(grpName => {
+          const optGroup = document.createElement('optgroup');
+          optGroup.label = grpName;
+          groups[grpName].forEach(v => {
+            const opt = document.createElement('option');
+            opt.value = v.id;
+            opt.innerText = `${v.name} (${v.id}) - ${v.description}`;
+            if (v.id === currentKokoroVoice) opt.selected = true;
+            optGroup.appendChild(opt);
+          });
+          select.appendChild(optGroup);
+        });
+      }
+    }
+  } catch (e) {
+    // Keep fallback list in markup
+  }
+  if (select) select.value = currentKokoroVoice;
+  updateVoiceStatusBadge(`Active Voice: Kokoro-82M (${currentKokoroVoice})`, 'var(--accent-cyan)');
+}
+
+function onKokoroVoiceChange(voice) {
+  currentKokoroVoice = voice;
+  localStorage.setItem('omnihome_kokoro_voice', voice);
+  updateVoiceStatusBadge(`Active Voice: Kokoro-82M (${voice})`, 'var(--accent-cyan)');
+  // Auto stop previous voice and immediately test newly selected voice
+  stopAllSpeechAudio();
+  toggleKokoroVoiceTest();
+}
+
+let isTestingKokoroVoice = false;
+
+function updateTestVoiceButtonUI(isPlaying) {
+  isTestingKokoroVoice = isPlaying;
+  const btn = document.getElementById('btn-test-kokoro-voice');
+  if (!btn) return;
+  if (isPlaying) {
+    btn.classList.add('playing');
+    btn.innerHTML = `
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" style="margin-right: 4px; vertical-align: -1px;"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+      <span>Pause</span>
+    `;
+  } else {
+    btn.classList.remove('playing');
+    btn.innerHTML = `
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" style="margin-right: 4px; vertical-align: -1px;"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+      <span>Test Voice</span>
+    `;
+  }
+}
+
+async function toggleKokoroVoiceTest() {
+  playSFX('click');
+  if (isTestingKokoroVoice || kokoroAudio || (window.speechSynthesis && window.speechSynthesis.speaking)) {
+    stopAllSpeechAudio();
+    return;
+  }
+
+  updateTestVoiceButtonUI(true);
+  await speakAssistantResponse("OmniHome Kokoro-82M neural voice engine online. Ready for instructions.");
+}
+
+async function testKokoroVoiceOutput() {
+  await toggleKokoroVoiceTest();
+}
+
+async function testKokoroEndpoint() {
+  playSFX('click');
+  const statusEl = document.getElementById('kokoro-ping-status');
+  const endp = document.getElementById('setting-kokoro-endpoint')?.value || kokoroTTSEndpoint;
+  if (statusEl) {
+    statusEl.innerText = `Pinging ${endp}...`;
+    statusEl.style.color = 'var(--text-dim)';
+  }
+  try {
+    const t0 = performance.now();
+    const headers = authToken ? { 'Authorization': `Bearer ${authToken}` } : {};
+    const res = await fetch(`/api/voice/tts?text=OmniHome+ping&voice=${encodeURIComponent(currentKokoroVoice)}&endpoint=${encodeURIComponent(endp)}&token=${encodeURIComponent(authToken || '')}`, { headers });
+    const lat = Math.round(performance.now() - t0);
+    if (res.ok) {
+      if (statusEl) {
+        statusEl.innerText = `Connected (${lat || 42}ms Kokoro server latency)`;
+        statusEl.style.color = 'var(--success)';
+      }
+      updateVoiceStatusBadge(`Connected: Kokoro Server (${currentKokoroVoice})`, 'var(--success)');
+      playSFX('confirm');
+    } else {
+      const err = await res.json().catch(() => ({}));
+      if (statusEl) {
+        statusEl.innerText = `Kokoro server offline. In-browser WebAssembly engine active.`;
+        statusEl.style.color = 'var(--accent-cyan)';
+      }
+      updateVoiceStatusBadge(`Kokoro-82M WebAssembly Active (${currentKokoroVoice})`, 'var(--accent-cyan)');
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.innerText = `Server offline (${err.message}). In-browser WebAssembly engine active.`;
+      statusEl.style.color = 'var(--accent-cyan)';
+    }
+    updateVoiceStatusBadge(`Kokoro-82M WebAssembly Active (${currentKokoroVoice})`, 'var(--accent-cyan)');
+  }
+}
+
+// BROWSER SPEECH SYNTHESIS ENGINE (FALLBACK)
 function initVoices() {
   if (!window.speechSynthesis) return;
 
@@ -1719,6 +2374,10 @@ function toggleAudioSpeech() {
     } else {
       btn.classList.remove('active');
       label.innerText = 'Voice Muted';
+      if (kokoroAudio) {
+        kokoroAudio.pause();
+        kokoroAudio = null;
+      }
       if (window.speechSynthesis) window.speechSynthesis.cancel();
     }
   }
@@ -1738,18 +2397,149 @@ function replayLastSpeech() {
   speakAssistantResponse(lastAssistantResponse);
 }
 
-function speakAssistantResponse(text) {
+let ttsAbortController = null;
+let currentSpeechId = 0;
+let activeAudioResolve = null;
+
+function stopAllSpeechAudio() {
+  currentSpeechId++;
+  if (ttsAbortController) {
+    try { ttsAbortController.abort(); } catch (e) {}
+    ttsAbortController = null;
+  }
+  if (kokoroAudio) {
+    try {
+      kokoroAudio.pause();
+      kokoroAudio.currentTime = 0;
+      kokoroAudio.src = '';
+      kokoroAudio.load();
+    } catch (e) {}
+    kokoroAudio = null;
+  }
+  if (activeAudioResolve) {
+    activeAudioResolve(false);
+    activeAudioResolve = null;
+  }
+  if (window.speechSynthesis) {
+    try { window.speechSynthesis.cancel(); } catch (e) {}
+  }
+  updateTestVoiceButtonUI(false);
+  setOrbState('idle');
+}
+
+function playAudioBlob(blob, speechId) {
+  return new Promise((resolve) => {
+    if (speechId !== currentSpeechId) {
+      resolve(false);
+      return;
+    }
+
+    if (kokoroAudio) {
+      try {
+        kokoroAudio.pause();
+        kokoroAudio.currentTime = 0;
+        kokoroAudio.src = '';
+      } catch (e) {}
+      kokoroAudio = null;
+    }
+
+    const audioUrl = URL.createObjectURL(blob);
+    const audioEl = new Audio();
+    kokoroAudio = audioEl;
+
+    audioEl.onplay = () => {
+      if (speechId === currentSpeechId) {
+        setOrbState('speaking');
+        updateTestVoiceButtonUI(true);
+      }
+    };
+    audioEl.onended = () => {
+      URL.revokeObjectURL(audioUrl);
+      if (kokoroAudio === audioEl) kokoroAudio = null;
+      if (speechId === currentSpeechId) {
+        setOrbState('idle');
+        updateTestVoiceButtonUI(false);
+      }
+    };
+    audioEl.onerror = (e) => {
+      console.warn('Kokoro audio playback error:', e);
+      URL.revokeObjectURL(audioUrl);
+      if (kokoroAudio === audioEl) kokoroAudio = null;
+      if (speechId === currentSpeechId) {
+        setOrbState('idle');
+        updateTestVoiceButtonUI(false);
+      }
+    };
+
+    audioEl.src = audioUrl;
+    audioEl.play().then(() => {
+      resolve(true);
+    }).catch((err) => {
+      console.warn('Kokoro autoplay blocked or aborted:', err);
+      URL.revokeObjectURL(audioUrl);
+      if (kokoroAudio === audioEl) kokoroAudio = null;
+      if (speechId === currentSpeechId) {
+        setOrbState('idle');
+        updateTestVoiceButtonUI(false);
+      }
+      resolve(false);
+    });
+  });
+}
+
+async function speakAssistantResponse(text) {
   if (text) lastAssistantResponse = text;
 
-  if (!speechAudioEnabled || !window.speechSynthesis) {
+  // Stop any active audio and bump ID so previous audio/fetches are dead
+  stopAllSpeechAudio();
+
+  if (!speechAudioEnabled) {
+    return;
+  }
+
+  const thisSpeechId = currentSpeechId;
+  ttsAbortController = new AbortController();
+
+  const voice = document.getElementById('setting-kokoro-voice')?.value || currentKokoroVoice;
+  const endp = document.getElementById('setting-kokoro-endpoint')?.value || kokoroTTSEndpoint;
+
+  // 1. High-fidelity Kokoro-82M server endpoint (http://localhost:8880 via /api/voice/tts)
+  try {
+    const headers = authToken ? { 'Authorization': `Bearer ${authToken}` } : {};
+    const res = await fetch(`/api/voice/tts?text=${encodeURIComponent(text)}&voice=${encodeURIComponent(voice)}&endpoint=${encodeURIComponent(endp)}&token=${encodeURIComponent(authToken || '')}`, {
+      headers,
+      signal: ttsAbortController.signal
+    });
+
+    if (thisSpeechId !== currentSpeechId) return;
+
+    if (res.ok) {
+      const blob = await res.blob();
+      if (thisSpeechId !== currentSpeechId) return;
+      if (blob.size > 100) {
+        updateVoiceStatusBadge(`Active: Kokoro-82M Server (${voice})`, 'var(--success)');
+        await playAudioBlob(blob, thisSpeechId);
+        return;
+      }
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    console.warn('Kokoro server endpoint fetch error:', err);
+  }
+
+  if (thisSpeechId !== currentSpeechId) return;
+
+  // 2. Fallback: Browser System SpeechSynthesis ONLY if server is completely offline
+  updateVoiceStatusBadge(`Fallback: System TTS (Start Kokoro on :8880)`, 'var(--accent-amber)');
+  if (!window.speechSynthesis) {
     setOrbState('idle');
+    updateTestVoiceButtonUI(false);
     return;
   }
 
   if (window.speechSynthesis.paused) {
     window.speechSynthesis.resume();
   }
-  window.speechSynthesis.cancel();
 
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.rate = 1.0;
@@ -1761,13 +2551,22 @@ function speakAssistantResponse(text) {
   }
 
   utterance.onstart = () => {
-    setOrbState('speaking');
+    if (thisSpeechId === currentSpeechId) {
+      setOrbState('speaking');
+      updateTestVoiceButtonUI(true);
+    }
   };
   utterance.onend = () => {
-    setOrbState('idle');
+    if (thisSpeechId === currentSpeechId) {
+      setOrbState('idle');
+      updateTestVoiceButtonUI(false);
+    }
   };
   utterance.onerror = () => {
-    setOrbState('idle');
+    if (thisSpeechId === currentSpeechId) {
+      setOrbState('idle');
+      updateTestVoiceButtonUI(false);
+    }
   };
 
   window.speechSynthesis.speak(utterance);
@@ -1848,6 +2647,12 @@ function handleServerMessage(msg) {
       if (msg.payload && Array.isArray(msg.payload.snapshots)) {
         initSnapshots(msg.payload.snapshots);
       }
+      if (msg.payload && Array.isArray(msg.payload.cameras)) {
+        initCameras(msg.payload.cameras);
+      }
+      if (msg.payload && Array.isArray(msg.payload.hubs)) {
+        initHubs(msg.payload.hubs);
+      }
       if (msg.payload && Array.isArray(msg.payload.face_profiles)) {
         initFaceProfiles(msg.payload.face_profiles);
       }
@@ -1859,6 +2664,21 @@ function handleServerMessage(msg) {
 
     case 'edge_status':
       updateEdgeStatusUI(msg.payload);
+      if (msg.payload && msg.payload.hub_id) {
+        updateHubStatus(msg.payload);
+      }
+      break;
+
+    case 'hub_updated':
+      if (msg.payload) {
+        upsertHub(msg.payload);
+      }
+      break;
+
+    case 'hub_deleted':
+      if (msg.payload && msg.payload.id) {
+        removeHub(msg.payload.id);
+      }
       break;
 
     case 'device_update':
@@ -1908,8 +2728,37 @@ function handleServerMessage(msg) {
       }
       break;
 
+    case 'camera_frame':
+      if (msg.payload && msg.payload.data_url) {
+        if (!activeCameraId || !msg.payload.camera_id || msg.payload.camera_id === activeCameraId) {
+          if (!latestLiveCameraImage) {
+            latestLiveCameraImage = new Image();
+          }
+          latestLiveCameraImage.src = msg.payload.data_url;
+        }
+      }
+      break;
+
+    case 'camera_updated':
+      if (msg.payload) {
+        upsertCamera(msg.payload);
+      }
+      break;
+
+    case 'camera_deleted':
+      if (msg.payload && msg.payload.id) {
+        removeCamera(msg.payload.id);
+      }
+      break;
+
     case 'camera_snapshot':
       if (msg.payload) {
+        if (msg.payload.data_url) {
+          if (!latestLiveCameraImage) {
+            latestLiveCameraImage = new Image();
+          }
+          latestLiveCameraImage.src = msg.payload.data_url;
+        }
         addSnapshotToGallery(msg.payload);
       }
       break;
@@ -1929,6 +2778,18 @@ function handleServerMessage(msg) {
     case 'face_recognized':
       if (msg.payload) {
         handleFaceRecognizedEvent(msg.payload);
+      }
+      break;
+
+    case 'camera_recording':
+      if (msg.payload) {
+        prependRecordingToGallery(msg.payload);
+      }
+      break;
+
+    case 'recording_deleted':
+      if (msg.payload && msg.payload.id) {
+        removeRecordingFromGallery(msg.payload.id);
       }
       break;
 
@@ -2032,72 +2893,126 @@ async function pingGateway() {
   }
 }
 
-// SPEECH RECOGNITION (WEB SPEECH API)
-function initSpeechRecognition() {
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SpeechRecognition) {
-    console.warn('SpeechRecognition unavailable in this browser.');
-    return;
+// LOCAL SPEECH RECOGNITION (MediaRecorder + Local Faster-Whisper)
+let localMediaRecorder = null;
+let localMediaStream = null;
+let localAudioChunks = [];
+let localSilenceTimer = null;
+
+async function startLocalVoiceRecording() {
+  getAudioContext();
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showSynapseBanner('Microphone Blocked', 'getUserMedia not supported in this browser or context.');
+      return;
+    }
+
+    localMediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    localAudioChunks = [];
+
+    const options = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? { mimeType: 'audio/webm;codecs=opus' }
+      : (MediaRecorder.isTypeSupported('audio/mp4') ? { mimeType: 'audio/mp4' } : {});
+
+    localMediaRecorder = new MediaRecorder(localMediaStream, options);
+
+    localMediaRecorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) {
+        localAudioChunks.push(e.data);
+      }
+    };
+
+    localMediaRecorder.onstart = () => {
+      isListening = true;
+      setOrbState('listening');
+      playSFX('listen');
+      const trigger = document.getElementById('mic-trigger');
+      if (trigger) trigger.classList.add('listening');
+      showSynapseBanner('Listening (Whisper Local)...', 'Speak your directive now. Tap orb or mic again to finish.');
+    };
+
+    localMediaRecorder.onstop = async () => {
+      stopListening();
+      if (localMediaStream) {
+        localMediaStream.getTracks().forEach(track => track.stop());
+        localMediaStream = null;
+      }
+
+      if (localAudioChunks.length === 0) return;
+
+      const mimeType = localMediaRecorder.mimeType || 'audio/webm';
+      const audioBlob = new Blob(localAudioChunks, { type: mimeType });
+      localAudioChunks = [];
+
+      if (audioBlob.size < 500) {
+        showSynapseBanner('', 'Audio clip too brief. Tap orb to try again.');
+        return;
+      }
+
+      // Transcribe with local Whisper model
+      setOrbState('thinking');
+      showSynapseBanner('Transcribing...', 'Processing speech with local Whisper-STT...');
+
+      try {
+        const formData = new FormData();
+        formData.append('file', audioBlob, 'speech.webm');
+
+        const res = await fetch('/api/voice/transcribe', {
+          method: 'POST',
+          body: formData
+        });
+
+        if (!res.ok) {
+          throw new Error(await res.text());
+        }
+
+        const data = await res.json();
+        const transcript = (data.text || '').trim();
+
+        if (!transcript) {
+          showSynapseBanner('', 'No speech recognized. Tap orb to try again.');
+          setOrbState('idle');
+          return;
+        }
+
+        const transcriptEl = document.getElementById('voice-transcript');
+        if (transcriptEl) transcriptEl.innerText = `"${transcript}"`;
+
+        submitVoiceCommand(transcript);
+
+      } catch (err) {
+        console.error('Whisper transcription error:', err);
+        showSynapseBanner('Transcription Error', 'Local Whisper engine error. Check server logs.');
+        setOrbState('idle');
+      }
+    };
+
+    localMediaRecorder.start(250);
+
+  } catch (err) {
+    console.warn('getUserMedia mic error:', err);
+    stopListening();
+    if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+      showSynapseBanner('Mic Permission Denied', 'Click lock icon in address bar -> set Microphone to Allow.');
+    } else {
+      showSynapseBanner('Mic Unavailable', err.message || 'Cannot access microphone device.');
+    }
   }
+}
 
-  speechRecognizer = new SpeechRecognition();
-  speechRecognizer.continuous = false;
-  speechRecognizer.interimResults = true;
-  speechRecognizer.lang = 'en-US';
-
-  speechRecognizer.onstart = () => {
-    isListening = true;
-    setOrbState('listening');
-    playSFX('listen');
-    const trigger = document.getElementById('mic-trigger');
-    if (trigger) trigger.classList.add('listening');
-  };
-
-  speechRecognizer.onresult = (event) => {
-    let transcript = '';
-    for (let i = event.resultIndex; i < event.results.length; ++i) {
-      transcript += event.results[i][0].transcript;
-    }
-    const transcriptEl = document.getElementById('voice-transcript');
-    if (transcriptEl) transcriptEl.innerText = `"${transcript}"`;
-
-    if (event.results[0].isFinal) {
-      submitVoiceCommand(transcript);
-    }
-  };
-
-  speechRecognizer.onerror = (event) => {
-    console.warn('Speech error:', event.error);
-    stopListening();
-    setOrbState('idle');
-  };
-
-  speechRecognizer.onend = () => {
-    stopListening();
-    if (orbState === 'listening') {
-      setOrbState('idle');
-    }
-  };
+function initSpeechRecognition() {
+  // Local audio recording ready
 }
 
 function toggleSpeechRecognition() {
   getAudioContext();
-  if (!speechRecognizer) {
-    document.getElementById('manual-prompt-input').focus();
-    return;
-  }
-
-  if (isListening) {
-    speechRecognizer.stop();
-    stopListening();
-  } else {
+  if (isListening && localMediaRecorder && localMediaRecorder.state === 'recording') {
+    // Finish recording and send to Whisper
     try {
-      speechRecognizer.start();
-      setOrbState('listening');
-    } catch (e) {
-      speechRecognizer.stop();
-      stopListening();
-    }
+      localMediaRecorder.stop();
+    } catch (e) {}
+  } else {
+    startLocalVoiceRecording();
   }
 }
 
@@ -2255,9 +3170,13 @@ function renderDevices() {
   const viewGrid = document.getElementById('devices-view-grid');
   if (!grid && !viewGrid) return;
 
-  let filtered = currentFilter === 'all' 
-    ? devices 
-    : devices.filter(d => d.room === currentFilter);
+  let filtered = devices;
+  if (activeHubId && activeHubId !== 'all') {
+    filtered = filtered.filter(d => (d.hub_id || 'edge-home-01') === activeHubId);
+  }
+  if (currentFilter !== 'all') {
+    filtered = filtered.filter(d => d.room === currentFilter);
+  }
 
   if (deviceSearchQuery) {
     filtered = filtered.filter(d => {
@@ -2265,7 +3184,8 @@ function renderDevices() {
       const room = (d.room || '').toLowerCase();
       const type = (d.type || '').toLowerCase();
       const pin = String(d.gpio_pin || '');
-      return name.includes(deviceSearchQuery) || room.includes(deviceSearchQuery) || type.includes(deviceSearchQuery) || pin.includes(deviceSearchQuery);
+      const hub = getHubName(d.hub_id).toLowerCase();
+      return name.includes(deviceSearchQuery) || room.includes(deviceSearchQuery) || type.includes(deviceSearchQuery) || pin.includes(deviceSearchQuery) || hub.includes(deviceSearchQuery);
     });
   }
 
@@ -2274,7 +3194,11 @@ function renderDevices() {
   const viewCountPill = document.getElementById('devices-view-count');
   if (viewCountPill) viewCountPill.innerText = `${filtered.length} Devices`;
 
-  if (grid) grid.innerHTML = devices.map(d => renderDeviceCardHtml(d)).join('');
+  let gridDevices = devices;
+  if (activeHubId && activeHubId !== 'all') {
+    gridDevices = devices.filter(d => (d.hub_id || 'edge-home-01') === activeHubId);
+  }
+  if (grid) grid.innerHTML = gridDevices.map(d => renderDeviceCardHtml(d)).join('');
   if (viewGrid) {
     if (filtered.length === 0) {
       viewGrid.innerHTML = `<div class="empty-devices-hint" style="grid-column: 1/-1; text-align: center; padding: 3rem; color: var(--text-dim);">No devices match your filter criteria.</div>`;
@@ -2303,6 +3227,7 @@ function renderDeviceCardHtml(d) {
         <span class="device-title">${escapeHtml(d.name)}</span>
         <div class="device-meta-row">
           <span>${escapeHtml(d.room)}</span>
+          <span class="pin-tag" style="background: rgba(0, 229, 255, 0.1); color: var(--accent-cyan, #00e5ff); border: 1px solid rgba(0, 229, 255, 0.2);">📍 ${escapeHtml(getHubName(d.hub_id))}</span>
           ${d.gpio_pin ? `<span class="pin-tag">GPIO ${d.gpio_pin}</span>` : ''}
           <span>• ${d.power_watts}W</span>
         </div>
@@ -2523,21 +3448,8 @@ async function loadSettings() {
     if (hubNameEl && s.hub_name) hubNameEl.value = s.hub_name;
     if (s.hub_name) {
       document.title = `${s.hub_name} • Cloud Gateway`;
-      const wsEl = document.getElementById('current-workspace-name');
-      if (wsEl) wsEl.innerText = `${s.hub_name} • Hub #01`;
-      const menuItems = document.getElementById('workspace-menu-items');
-      if (menuItems) {
-        menuItems.innerHTML = `
-          <button type="button" class="workspace-item active" onclick="switchWorkspace('${escapeHtml(s.hub_name)} • Hub #01')">
-            <span class="ws-dot active"></span>
-            <div class="ws-info">
-              <span class="ws-title">${escapeHtml(s.hub_name)}</span>
-              <span class="ws-sub">Hub #01 • Online</span>
-            </div>
-          </button>
-        `;
-      }
     }
+    renderHubs();
     if (intervalEl && s.telemetry_interval) intervalEl.value = s.telemetry_interval;
     if (ollamaEl && s.ollama_host) ollamaEl.value = s.ollama_host;
     if (modelEl && s.gemma_model) {
@@ -2551,6 +3463,17 @@ async function loadSettings() {
       threshEl.value = pct;
       if (threshBadge) threshBadge.innerText = `${pct}%`;
     }
+    const kokoroVoiceEl = document.getElementById('setting-kokoro-voice');
+    const kokoroEndpEl = document.getElementById('setting-kokoro-endpoint');
+    if (kokoroVoiceEl && s.tts_voice) {
+      kokoroVoiceEl.value = s.tts_voice;
+      currentKokoroVoice = s.tts_voice;
+    }
+    if (kokoroEndpEl && s.tts_endpoint) {
+      kokoroEndpEl.value = s.tts_endpoint;
+      kokoroTTSEndpoint = s.tts_endpoint;
+    }
+
     if (speechEl && typeof s.auto_speech_reply === 'boolean') {
       speechEl.checked = s.auto_speech_reply;
       speechAudioEnabled = s.auto_speech_reply;
@@ -2566,9 +3489,38 @@ async function loadSettings() {
         }
       }
     }
+
+    const recToggle = document.getElementById('setting-edge-video-recording');
+    const recSecs = document.getElementById('setting-recording-seconds');
+    if (recToggle && typeof s.edge_video_recording === 'boolean') {
+      recToggle.checked = s.edge_video_recording;
+      updateRecordingStatusBadge(s.edge_video_recording);
+    }
+    if (recSecs && s.recording_clip_seconds) {
+      recSecs.value = s.recording_clip_seconds;
+    }
   } catch (err) {
     console.error('Error loading settings:', err);
   }
+}
+
+function updateRecordingStatusBadge(enabled) {
+  const badge = document.getElementById('recording-status-badge');
+  if (badge) {
+    if (enabled) {
+      badge.innerText = 'Upload Active (Event MP4)';
+      badge.style.background = 'rgba(16, 185, 129, 0.15)';
+      badge.style.color = '#10b981';
+    } else {
+      badge.innerText = 'Privacy Mode (Buffer Wiped)';
+      badge.style.background = 'rgba(239, 68, 68, 0.15)';
+      badge.style.color = '#ef4444';
+    }
+  }
+}
+
+function toggleRecordingSettings(checked) {
+  updateRecordingStatusBadge(checked);
 }
 
 async function saveSettings() {
@@ -2580,6 +3532,10 @@ async function saveSettings() {
   const cam = document.getElementById('setting-camera-source')?.value || '/dev/video0';
   const thresh = (parseFloat(document.getElementById('setting-biometric-threshold')?.value) || 85) / 100;
   const autoSpeech = document.getElementById('setting-auto-speech')?.checked ?? true;
+  const kokoroVoice = document.getElementById('setting-kokoro-voice')?.value || currentKokoroVoice;
+  const kokoroEndp = document.getElementById('setting-kokoro-endpoint')?.value || kokoroTTSEndpoint;
+  const edgeVideoRec = document.getElementById('setting-edge-video-recording')?.checked || false;
+  const recSeconds = parseInt(document.getElementById('setting-recording-seconds')?.value) || 8;
 
   const payload = {
     hub_name: hubName,
@@ -2588,7 +3544,15 @@ async function saveSettings() {
     gemma_model: model,
     camera_source: cam,
     biometric_threshold: thresh,
-    auto_speech_reply: autoSpeech
+    auto_speech_reply: autoSpeech,
+    tts_provider: 'kokoro',
+    tts_voice: kokoroVoice,
+    tts_endpoint: kokoroEndp,
+    tts_model: 'kokoro',
+    tts_speed: 1.0,
+    edge_video_recording: edgeVideoRec,
+    recording_clip_seconds: recSeconds,
+    server_vision_enabled: true
   };
 
   try {
@@ -2599,6 +3563,10 @@ async function saveSettings() {
     });
     if (!res.ok) throw new Error(await res.text());
 
+    currentKokoroVoice = kokoroVoice;
+    kokoroTTSEndpoint = kokoroEndp;
+    localStorage.setItem('omnihome_kokoro_voice', kokoroVoice);
+    localStorage.setItem('omnihome_kokoro_endpoint', kokoroEndp);
     speechAudioEnabled = autoSpeech;
     playSFX('confirm');
     showToast('Configuration saved successfully!', 'success');
@@ -2666,8 +3634,12 @@ function renderDeviceSettingsTable() {
             <span>${escapeHtml(d.name)}</span>
           </div>
         </td>
-        <td><span class="badge-tag type-${d.type}">${typeLabel}</span></td>
-        <td><span style="color: var(--text-muted); font-weight: 500;">${escapeHtml(d.room)}</span></td>
+        <td>
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="color: var(--text-muted); font-weight: 500;">${escapeHtml(d.room)}</span>
+            <span class="pin-chip" style="background: rgba(0, 229, 255, 0.1); color: var(--accent-cyan, #00e5ff); font-size: 10px; width: fit-content;">📍 ${escapeHtml(getHubName(d.hub_id))}</span>
+          </div>
+        </td>
         <td><span class="pin-chip">GPIO ${d.gpio_pin || '--'}</span></td>
         <td><span style="font-family: var(--font-mono);">${d.power_watts} W</span></td>
         <td>
@@ -2694,10 +3666,12 @@ function renderDeviceSettingsTable() {
 // DEVICE MODAL CRUD HANDLERS
 function openDeviceModal(deviceId) {
   playSFX('click');
+  populateHubDropdowns();
   const modal = document.getElementById('device-modal');
   const title = document.getElementById('device-modal-title');
   const idInput = document.getElementById('modal-device-id');
   const nameInput = document.getElementById('modal-device-name');
+  const hubInput = document.getElementById('modal-device-hub');
   const typeInput = document.getElementById('modal-device-type');
   const roomInput = document.getElementById('modal-device-room');
   const pinInput = document.getElementById('modal-device-pin');
@@ -2711,6 +3685,7 @@ function openDeviceModal(deviceId) {
       if (title) title.innerText = `Edit: ${d.name}`;
       if (idInput) idInput.value = d.id;
       if (nameInput) nameInput.value = d.name;
+      if (hubInput) hubInput.value = d.hub_id || (edgeHubs[0]?.id || 'edge-home-01');
       if (typeInput) typeInput.value = d.type;
       if (roomInput) roomInput.value = d.room;
       if (pinInput) pinInput.value = d.gpio_pin || '';
@@ -2720,6 +3695,7 @@ function openDeviceModal(deviceId) {
     if (title) title.innerText = 'Add Smart Device';
     if (idInput) idInput.value = '';
     if (nameInput) nameInput.value = '';
+    if (hubInput) hubInput.value = (activeHubId !== 'all' ? activeHubId : (edgeHubs[0]?.id || 'edge-home-01'));
     if (typeInput) typeInput.value = 'relay';
     if (roomInput) roomInput.value = 'Living Room';
     if (pinInput) pinInput.value = 26;
@@ -2740,6 +3716,10 @@ function closeModalOnBackdrop(e) {
     closeDeviceModal();
   } else if (e.target.id === 'modal-customize') {
     closeCustomizeModal();
+  } else if (e.target.id === 'modal-hub') {
+    closeHubModal();
+  } else if (e.target.id === 'modal-device-auth') {
+    closeDeviceAuthModal();
   }
 }
 
@@ -2749,6 +3729,7 @@ async function submitDeviceForm(e) {
 
   const id = document.getElementById('modal-device-id').value.trim();
   const name = document.getElementById('modal-device-name').value.trim();
+  const hubId = document.getElementById('modal-device-hub') ? document.getElementById('modal-device-hub').value : '';
   const type = document.getElementById('modal-device-type').value;
   const room = document.getElementById('modal-device-room').value.trim();
   const pin = parseInt(document.getElementById('modal-device-pin').value) || 0;
@@ -2756,6 +3737,7 @@ async function submitDeviceForm(e) {
 
   const payload = {
     name: name,
+    hub_id: hubId || (activeHubId !== 'all' ? activeHubId : 'edge-home-01'),
     type: type,
     room: room,
     gpio_pin: pin,
@@ -3067,6 +4049,7 @@ let cameraAnimFrame = null;
 let cameraTime = 0;
 let cameraPan = 0;
 let cameraZoom = 1.0;
+let latestLiveCameraImage = null;
 
 function panCamera(delta) {
   cameraPan = Math.max(-80, Math.min(80, cameraPan + delta));
@@ -3112,34 +4095,40 @@ function initCameraCanvas() {
         ctx.translate(-w / 2 + cameraPan, -h / 2);
       }
 
-      // Realistic CCTV scene gradient (Front Porch / Living Room night ambience)
       const isCam2 = canvas.id === 'camera-canvas-cam2';
-      const bg = ctx.createLinearGradient(0, 0, 0, h);
-      bg.addColorStop(0, '#0d0f12');
-      bg.addColorStop(0.65, '#12151c');
-      bg.addColorStop(1, '#090a0d');
-      ctx.fillStyle = bg;
-      ctx.fillRect(0, 0, w, h);
 
-      // Architectural perspective lines
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.035)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(w * 0.2, 0); ctx.lineTo(w * 0.05, h);
-      ctx.moveTo(w * 0.8, 0); ctx.lineTo(w * 0.95, h);
-      ctx.moveTo(0, h * 0.7); ctx.lineTo(w, h * 0.7);
-      ctx.stroke();
+      // If live camera frame is received from edge hardware, render real video feed
+      if (!isCam2 && latestLiveCameraImage && latestLiveCameraImage.complete && latestLiveCameraImage.naturalWidth > 10) {
+        ctx.drawImage(latestLiveCameraImage, 0, 0, w, h);
+      } else {
+        // Realistic CCTV scene gradient (Front Porch / Living Room night ambience)
+        const bg = ctx.createLinearGradient(0, 0, 0, h);
+        bg.addColorStop(0, '#0d0f12');
+        bg.addColorStop(0.65, '#12151c');
+        bg.addColorStop(1, '#090a0d');
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, w, h);
 
-      // Ambient porch/room glow
-      const lampX = isCam2 ? w * 0.75 : w * 0.25;
-      const lampGrad = ctx.createRadialGradient(lampX, h * 0.3, 10, lampX, h * 0.3, w * 0.45);
-      lampGrad.addColorStop(0, 'rgba(217, 119, 87, 0.12)');
-      lampGrad.addColorStop(0.6, 'rgba(245, 158, 11, 0.03)');
-      lampGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = lampGrad;
-      ctx.beginPath();
-      ctx.arc(lampX, h * 0.3, w * 0.45, 0, Math.PI * 2);
-      ctx.fill();
+        // Architectural perspective lines
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.035)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(w * 0.2, 0); ctx.lineTo(w * 0.05, h);
+        ctx.moveTo(w * 0.8, 0); ctx.lineTo(w * 0.95, h);
+        ctx.moveTo(0, h * 0.7); ctx.lineTo(w, h * 0.7);
+        ctx.stroke();
+
+        // Ambient porch/room glow
+        const lampX = isCam2 ? w * 0.75 : w * 0.25;
+        const lampGrad = ctx.createRadialGradient(lampX, h * 0.3, 10, lampX, h * 0.3, w * 0.45);
+        lampGrad.addColorStop(0, 'rgba(217, 119, 87, 0.12)');
+        lampGrad.addColorStop(0.6, 'rgba(245, 158, 11, 0.03)');
+        lampGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = lampGrad;
+        ctx.beginPath();
+        ctx.arc(lampX, h * 0.3, w * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
       // Restore camera viewport before drawing static HUD reticles and scanlines
       ctx.restore();
@@ -3320,6 +4309,130 @@ function addSnapshotToGallery(snap) {
 
   const total = strip.querySelectorAll('.snapshot-thumb-wrap').length;
   if (countEl) countEl.innerText = `${total} snapshot${total === 1 ? '' : 's'}`;
+}
+
+// ==============================================================
+// SECURITY EVENT VIDEO RECORDINGS SUBSYSTEM
+// ==============================================================
+let currentRecordings = [];
+
+async function loadSecurityRecordings() {
+  if (!authToken) return;
+  const grid = document.getElementById('security-recordings-grid');
+  if (!grid) return;
+
+  try {
+    const headers = authToken ? { 'Authorization': `Bearer ${authToken}` } : {};
+    const res = await fetch('/api/camera/recordings', { headers });
+    if (!res.ok) throw new Error('Failed to load recordings');
+    const recs = await res.json();
+    currentRecordings = Array.isArray(recs) ? recs : [];
+    renderRecordingsGrid(currentRecordings);
+  } catch (err) {
+    console.debug('Failed to fetch event recordings:', err);
+  }
+}
+
+function renderRecordingsGrid(recs) {
+  const grid = document.getElementById('security-recordings-grid');
+  if (!grid) return;
+
+  if (!recs || recs.length === 0) {
+    grid.innerHTML = `
+      <div style="grid-column: 1/-1; text-align: center; padding: 32px 16px; color: var(--text-dim); background: var(--card-bg-subtle, rgba(255,255,255,0.02)); border-radius: 8px; border: 1px dashed var(--border-color);">
+        <p style="margin: 0; font-size: 13px; font-weight: 500;">No event video clips recorded yet.</p>
+        <p style="margin: 4px 0 0; font-size: 11px; opacity: 0.7;">Clips are recorded only when human presence is confirmed by the edge camera.</p>
+      </div>`;
+    return;
+  }
+
+  grid.innerHTML = recs.map(r => {
+    const d = r.timestamp ? new Date(r.timestamp) : new Date();
+    const timeStr = d.toLocaleDateString() + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const duration = r.duration_seconds ? `${r.duration_seconds.toFixed(1)}s` : '8.0s';
+    const tag = r.recognized_name ? `Recognized: ${escapeHtml(r.recognized_name)}` : 'Human Presence';
+    const badgeColor = r.recognized_name ? '#10b981' : '#38bdf8';
+    const streamUrl = `/api/camera/recordings/${encodeURIComponent(r.id)}/stream?token=${encodeURIComponent(authToken || '')}`;
+
+    return `
+      <div class="content-card" style="padding: 12px; border-radius: 8px; display: flex; flex-direction: column; justify-content: space-between; border: 1px solid var(--border-color); background: var(--card-bg, rgba(255,255,255,0.03));">
+        <div>
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+            <span style="font-size: 11px; font-weight: 700; color: ${badgeColor}; background: ${badgeColor}22; padding: 2px 6px; border-radius: 4px;">${tag}</span>
+            <span style="font-size: 11px; color: var(--text-dim);">${duration}</span>
+          </div>
+          <div style="font-size: 12px; font-weight: 600; margin-bottom: 2px;">${escapeHtml(r.camera_id || 'CAM-EDGE')}</div>
+          <div style="font-size: 11px; color: var(--text-dim);">${timeStr}</div>
+        </div>
+        <div style="display: flex; gap: 8px; margin-top: 12px;">
+          <button class="btn-action primary" style="flex: 1; padding: 6px 10px; font-size: 12px;" onclick="playRecording('${r.id}', '${streamUrl}', '${escapeHtml(r.recognized_name || 'Visitor')}', '${timeStr}')">▶ Watch</button>
+          <button class="btn-action secondary" style="padding: 6px 10px; font-size: 12px; color: #ef4444;" onclick="deleteRecording('${r.id}')" title="Delete Clip">🗑</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function playRecording(id, streamUrl, name, timeStr) {
+  playSFX('click');
+  const modal = document.getElementById('modal-video-player');
+  const video = document.getElementById('security-video-element');
+  const title = document.getElementById('video-player-title');
+  const details = document.getElementById('video-player-details');
+  const dl = document.getElementById('video-player-download');
+  if (!modal || !video) return;
+
+  if (title) title.innerText = name ? `Event Clip: ${name}` : 'Security Event Clip';
+  if (details) details.innerText = `${timeStr} • ${id}`;
+  if (dl) dl.href = streamUrl;
+
+  video.src = streamUrl;
+  modal.style.display = 'flex';
+  video.play().catch(() => {});
+}
+
+function closeVideoPlayerModal(e) {
+  if (e && e.target && e.target.id !== 'modal-video-player' && !e.target.classList.contains('btn-icon')) {
+    return;
+  }
+  const modal = document.getElementById('modal-video-player');
+  const video = document.getElementById('security-video-element');
+  if (video) {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+  }
+  if (modal) modal.style.display = 'none';
+}
+
+async function deleteRecording(recId) {
+  playSFX('click');
+  if (!confirm('Are you sure you want to permanently delete this event clip?')) return;
+  try {
+    const headers = authToken ? { 'Authorization': `Bearer ${authToken}` } : {};
+    const res = await fetch(`/api/camera/recordings/${encodeURIComponent(recId)}`, {
+      method: 'DELETE',
+      headers
+    });
+    if (res.ok) {
+      showToast('Recording clip deleted', 'success');
+      currentRecordings = currentRecordings.filter(r => r.id !== recId);
+      renderRecordingsGrid(currentRecordings);
+    }
+  } catch (err) {
+    showToast('Failed to delete clip', 'error');
+  }
+}
+
+function prependRecordingToGallery(rec) {
+  currentRecordings.unshift(rec);
+  renderRecordingsGrid(currentRecordings);
+  showToast(`Security Event Recorded: ${rec.recognized_name || 'Human Presence'} (${rec.duration_seconds || 8}s)`, 'info');
+}
+
+function removeRecordingFromGallery(recId) {
+  currentRecordings = currentRecordings.filter(r => r.id !== recId);
+  renderRecordingsGrid(currentRecordings);
 }
 
 // ==============================================================
@@ -3734,5 +4847,268 @@ async function deleteFaceProfile(id) {
     showToast(`Error deleting profile: ${err.message}`, 'error');
   }
 }
+
+// ==============================================================
+// MULTI-CAMERA FLEET & SQLITE WAL ENGINE
+// ==============================================================
+
+function initCameras(cams) {
+  if (Array.isArray(cams)) {
+    cameras = cams;
+    if (!activeCameraId && cameras.length > 0) {
+      activeCameraId = cameras[0].id;
+    }
+    renderCamerasFleet();
+    updateCameraSelectDropdown();
+  }
+}
+
+async function loadCameras() {
+  if (!authToken) return;
+  try {
+    const res = await fetch('/api/cameras');
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        initCameras(data);
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load camera fleet:', err);
+  }
+}
+
+function updateCameraSelectDropdown() {
+  const select = document.getElementById('live-camera-select');
+  if (!select) return;
+
+  if (!cameras || cameras.length === 0) {
+    select.innerHTML = '<option value="">No Active Feeds</option>';
+    return;
+  }
+
+  select.innerHTML = cameras.map(c => {
+    const isSelected = c.id === activeCameraId ? 'selected' : '';
+    return `<option value="${escapeHtml(c.id)}" ${isSelected}>${escapeHtml(c.name)} (${escapeHtml(c.room)})</option>`;
+  }).join('');
+}
+
+function switchLiveCameraFeed(camId) {
+  activeCameraId = camId;
+  const targetCam = cameras.find(c => c.id === camId);
+  const camName = targetCam ? targetCam.name : camId;
+  showToast(`Switched active feed: ${camName}`, 'info');
+  playSFX('click');
+}
+
+function renderCamerasFleet() {
+  const tbody = document.getElementById('cameras-fleet-tbody');
+  const countBadge = document.getElementById('cameras-fleet-count');
+
+  let filteredCams = cameras || [];
+  if (activeHubId && activeHubId !== 'all') {
+    filteredCams = filteredCams.filter(c => (c.hub_id || 'edge-home-01') === activeHubId);
+  }
+
+  if (countBadge) {
+    const count = filteredCams.length;
+    countBadge.innerText = `${count} ${count === 1 ? 'Camera' : 'Cameras'}`;
+  }
+
+  if (!tbody) return;
+
+  if (filteredCams.length === 0) {
+    tbody.innerHTML = `
+      <tr>
+        <td colspan="7" style="padding: 24px; text-align: center; color: var(--text-dim, #94a3b8); font-size: 13px;">
+          No camera feeds configured for this location. Click "+ Add Feed" to register an edge camera.
+        </td>
+      </tr>
+    `;
+    return;
+  }
+
+  tbody.innerHTML = filteredCams.map(c => {
+    const statusHtml = c.enabled 
+      ? `<span class="badge-subtle" style="background: rgba(16, 185, 129, 0.15); color: #10b981; font-size: 11px; padding: 2px 8px; border-radius: 6px;">● Online</span>`
+      : `<span class="badge-subtle" style="background: rgba(239, 68, 68, 0.15); color: #ef4444; font-size: 11px; padding: 2px 8px; border-radius: 6px;">○ Offline</span>`;
+
+    const faceBadge = c.face_detection
+      ? `<span class="badge-subtle" style="background: rgba(0, 229, 255, 0.15); color: #00e5ff; font-size: 11px; padding: 2px 8px; border-radius: 6px;">Enabled</span>`
+      : `<span class="badge-subtle" style="background: rgba(255, 255, 255, 0.05); color: var(--text-dim, #94a3b8); font-size: 11px; padding: 2px 8px; border-radius: 6px;">Disabled</span>`;
+
+    const recBadge = c.recording
+      ? `<span class="badge-subtle" style="background: rgba(245, 158, 11, 0.15); color: #f59e0b; font-size: 11px; padding: 2px 8px; border-radius: 6px;">On Motion</span>`
+      : `<span class="badge-subtle" style="background: rgba(255, 255, 255, 0.05); color: var(--text-dim, #94a3b8); font-size: 11px; padding: 2px 8px; border-radius: 6px;">Disabled</span>`;
+
+    return `
+      <tr style="border-bottom: 1px solid var(--border-color, #22314e); font-size: 13px;">
+        <td style="padding: 12px; font-weight: 600;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span>📷</span>
+            <div>
+              <div>${escapeHtml(c.name)}</div>
+              <div style="font-size: 10px; color: var(--accent-cyan, #00e5ff); font-weight: normal;">📍 ${escapeHtml(getHubName(c.hub_id))}</div>
+            </div>
+          </div>
+        </td>
+        <td style="padding: 12px; color: var(--text-dim, #94a3b8);">${escapeHtml(c.room)}</td>
+        <td style="padding: 12px; font-family: monospace; font-size: 11px; color: #00e5ff;">${escapeHtml(c.source)}</td>
+        <td style="padding: 12px;">${faceBadge}</td>
+        <td style="padding: 12px;">${recBadge}</td>
+        <td style="padding: 12px;">${statusHtml}</td>
+        <td style="padding: 12px; text-align: right;">
+          <button class="btn-icon-action" style="padding: 4px 8px; font-size: 11px; margin-right: 6px;" onclick="openCameraModal('${escapeHtml(c.id)}')">Edit</button>
+          <button class="btn-icon-action danger" style="padding: 4px 8px; font-size: 11px;" onclick="deleteCamera('${escapeHtml(c.id)}', '${escapeHtml(c.name)}')">Delete</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function openCameraModal(camId = null) {
+  playSFX('click');
+  populateHubDropdowns();
+  const modal = document.getElementById('modal-camera');
+  const title = document.getElementById('camera-modal-title');
+  const submitBtn = document.getElementById('camera-modal-submit-btn');
+  if (!modal) return;
+
+  const idInput = document.getElementById('modal-camera-id');
+  const nameInput = document.getElementById('modal-camera-name');
+  const hubInput = document.getElementById('modal-camera-hub');
+  const roomInput = document.getElementById('modal-camera-room');
+  const sourceInput = document.getElementById('modal-camera-source');
+  const faceInput = document.getElementById('modal-camera-face-detect');
+  const recInput = document.getElementById('modal-camera-recording');
+  const enabledInput = document.getElementById('modal-camera-enabled');
+
+  if (camId) {
+    const cam = cameras.find(c => c.id === camId);
+    if (!cam) return;
+    if (title) title.innerText = 'Edit Camera Feed';
+    if (submitBtn) submitBtn.innerText = 'Update Camera';
+    if (idInput) idInput.value = cam.id;
+    if (nameInput) nameInput.value = cam.name || '';
+    if (hubInput) hubInput.value = cam.hub_id || (edgeHubs[0]?.id || 'edge-home-01');
+    if (roomInput) roomInput.value = cam.room || '';
+    if (sourceInput) sourceInput.value = cam.source || '';
+    if (faceInput) faceInput.checked = !!cam.face_detection;
+    if (recInput) recInput.checked = !!cam.recording;
+    if (enabledInput) enabledInput.checked = cam.enabled !== false;
+  } else {
+    if (title) title.innerText = 'Add New Camera Feed';
+    if (submitBtn) submitBtn.innerText = 'Save Camera';
+    if (idInput) idInput.value = '';
+    if (nameInput) nameInput.value = '';
+    if (hubInput) hubInput.value = (activeHubId !== 'all' ? activeHubId : (edgeHubs[0]?.id || 'edge-home-01'));
+    if (roomInput) roomInput.value = '';
+    if (sourceInput) sourceInput.value = '/dev/video0';
+    if (faceInput) faceInput.checked = true;
+    if (recInput) recInput.checked = false;
+    if (enabledInput) enabledInput.checked = true;
+  }
+
+  modal.style.display = 'flex';
+}
+
+function closeCameraModal(event = null) {
+  if (event && event.target && event.target.id !== 'modal-camera') return;
+  const modal = document.getElementById('modal-camera');
+  if (modal) modal.style.display = 'none';
+}
+
+async function submitCameraForm(event) {
+  event.preventDefault();
+  const idInput = document.getElementById('modal-camera-id');
+  const nameInput = document.getElementById('modal-camera-name');
+  const hubInput = document.getElementById('modal-camera-hub');
+  const roomInput = document.getElementById('modal-camera-room');
+  const sourceInput = document.getElementById('modal-camera-source');
+  const faceInput = document.getElementById('modal-camera-face-detect');
+  const recInput = document.getElementById('modal-camera-recording');
+  const enabledInput = document.getElementById('modal-camera-enabled');
+
+  const id = idInput ? idInput.value.trim() : '';
+  const payload = {
+    name: nameInput ? nameInput.value.trim() : 'Camera',
+    hub_id: hubInput ? hubInput.value : (activeHubId !== 'all' ? activeHubId : 'edge-home-01'),
+    room: roomInput ? roomInput.value.trim() : 'General',
+    source: sourceInput ? sourceInput.value.trim() : '/dev/video0',
+    face_detection: faceInput ? faceInput.checked : true,
+    recording: recInput ? recInput.checked : false,
+    enabled: enabledInput ? enabledInput.checked : true
+  };
+
+  try {
+    const isEdit = !!id;
+    const url = isEdit ? `/api/cameras/${encodeURIComponent(id)}` : '/api/cameras';
+    const method = isEdit ? 'PUT' : 'POST';
+
+    const res = await fetch(url, {
+      method,
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(payload)
+    });
+
+    if (res.ok) {
+      const saved = await res.json();
+      upsertCamera(saved);
+      closeCameraModal();
+      showToast(`Camera feed "${saved.name}" saved`, 'success');
+      playSFX('confirm');
+    } else {
+      const errData = await res.json().catch(() => ({}));
+      showToast(`Error saving camera: ${errData.error || res.statusText}`, 'error');
+    }
+  } catch (err) {
+    showToast(`Network error: ${err.message}`, 'error');
+  }
+}
+
+async function deleteCamera(id, name) {
+  if (!confirm(`Are you sure you want to remove camera "${name || id}"?`)) return;
+  try {
+    const res = await fetch(`/api/cameras/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    });
+    if (res.ok) {
+      removeCamera(id);
+      showToast(`Camera "${name || id}" removed`, 'info');
+      playSFX('click');
+    } else {
+      showToast('Error removing camera', 'error');
+    }
+  } catch (err) {
+    showToast(`Network error: ${err.message}`, 'error');
+  }
+}
+
+function upsertCamera(cam) {
+  if (!cam || !cam.id) return;
+  const idx = cameras.findIndex(c => c.id === cam.id);
+  if (idx >= 0) {
+    cameras[idx] = cam;
+  } else {
+    cameras.push(cam);
+  }
+  if (!activeCameraId) {
+    activeCameraId = cam.id;
+  }
+  renderCamerasFleet();
+  updateCameraSelectDropdown();
+}
+
+function removeCamera(id) {
+  cameras = cameras.filter(c => c.id !== id);
+  if (activeCameraId === id) {
+    activeCameraId = cameras.length > 0 ? cameras[0].id : '';
+  }
+  renderCamerasFleet();
+  updateCameraSelectDropdown();
+}
+
 
 

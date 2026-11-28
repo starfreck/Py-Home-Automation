@@ -396,14 +396,26 @@ class HomeProvider extends ChangeNotifier {
           name: 'All On',
           icon: '☀️',
           description: 'All relays and illumination active',
-          actions: {},
+          actions: {
+            'device-1': true,
+            'device-2': true,
+            'device-3': true,
+            'device-4': true,
+            'device-5': true,
+          },
         ),
         AutomationScene(
           id: 'all_off',
           name: 'All Off',
           icon: '🌙',
           description: 'Eco standby mode for all rooms',
-          actions: {},
+          actions: {
+            'device-1': false,
+            'device-2': false,
+            'device-3': false,
+            'device-4': false,
+            'device-5': false,
+          },
         ),
       ];
     }
